@@ -1202,7 +1202,9 @@ it('keeps one conversation per problem and a general one, switched from History'
 
   // Back in the problem's conversation the hint ladder is where it was left.
   await openHistory('zh');
-  await act(async () => { fireEvent.click(document.querySelector<HTMLElement>('.chat-thread-row:last-child .notes-dropdown-item')!); });
+  // History says where conversations live, so nobody expects them in a backup or on another device.
+  assert.ok(screen.getByText('对话仅保存在本设备，不包含在备份和设备同步中。'));
+  await act(async () => { fireEvent.click(document.querySelector<HTMLElement>('.chat-thread-row:last-of-type .notes-dropdown-item')!); });
   assert.equal(screen.getByRole('heading', { name: '#42 Trapping Rain Water' }).tagName, 'H2');
   assert.equal(screen.getByRole('button', { name: '下一个提示（2/3）' }).tagName, 'BUTTON');
   assert.equal(screen.queryByText('动态规划怎么入门？'), null);
@@ -1258,7 +1260,7 @@ it('lets an answer finish in its own conversation while another one is shown', a
   await act(async () => { release(); });
   await act(async () => { setChatProblem({ ...rain }); });
   await openHistory();
-  await act(async () => { fireEvent.click(document.querySelector<HTMLElement>('.chat-thread-row:last-child .notes-dropdown-item')!); });
+  await act(async () => { fireEvent.click(document.querySelector<HTMLElement>('.chat-thread-row:last-of-type .notes-dropdown-item')!); });
   await waitFor(() => screen.getByText('Slow answer'));
   await waitFor(() => assert.equal(JSON.parse(localStorage.getItem('leetcode_tracker_chat_threads_v1')!).threads.length, 2));
 });
@@ -1751,14 +1753,39 @@ it('lets a proposal be adjusted before confirming and an applied change be taken
     '[Proposed change tracker_patch_note: the user edited its values, then confirmed it and it was applied]',
   ].join('\n'));
 
-  // What an undo needs stays in memory; a change caught mid-undo is stored as applied.
+  // An undo that was used or refused is not stored again.
   await waitFor(() => screen.getByText('ok'));
   await waitFor(() => assert.ok(localStorage.getItem('leetcode_tracker_chat_threads_v1')?.includes('undone')));
   assert.doesNotMatch(localStorage.getItem('leetcode_tracker_chat_threads_v1')!, /"undo":|hash-2/);
-  localStorage.setItem('leetcode_tracker_chat_threads_v1', JSON.stringify({ current: { key: 'general' }, threads: [{ key: 'general', usedAt: Date.now(), entries: [
-    { id: 'a', role: 'assistant', content: 'Confirm it.', state: 'done', changes: [{ ...practiceCard, state: 'undoing', undo: practiceUndo }] },
+  // A stored undo survives a restart for an applied change, including one caught mid-undo.
+  // Other states and malformed details do not get one.
+  const storeChanges = (changes: unknown[]) => localStorage.setItem('leetcode_tracker_chat_threads_v1', JSON.stringify({ current: { key: 'general' }, threads: [{ key: 'general', usedAt: Date.now(), entries: [
+    { id: 'a', role: 'assistant', content: 'Confirm it.', state: 'done', changes },
   ] }] }));
-  assert.deepEqual(loadChatState().threads.general.entries[0].changes, [{ ...practiceCard, state: 'applied' }]);
+  storeChanges([
+    { ...practiceCard, state: 'undoing', undo: practiceUndo },
+    { ...practiceCard, id: 'p2', state: 'applied', undo: practiceUndo },
+    { ...practiceCard, id: 'p3', state: 'pending', undo: practiceUndo },
+    { ...practiceCard, id: 'p4', state: 'applied', undo: { kind: 'unknown' } },
+  ]);
+  assert.deepEqual(loadChatState().threads.general.entries[0].changes, [
+    { ...practiceCard, state: 'applied', undo: practiceUndo },
+    { ...practiceCard, id: 'p2', state: 'applied', undo: practiceUndo },
+    { ...practiceCard, id: 'p3', state: 'pending' },
+    { ...practiceCard, id: 'p4', state: 'applied' },
+  ]);
+  // Saving keeps a small undo and leaves out one that holds a long earlier note.
+  const longNote = { kind: 'note' as const, frontendId: '42', content: 'x'.repeat(30_000), expectedContentHash: 'hash-3' };
+  const loaded = loadChatState();
+  const entry = loaded.threads.general.entries[0];
+  saveChatState({ ...loaded, threads: { general: { ...loaded.threads.general, entries: [{ ...entry, changes: [
+    { ...practiceCard, state: 'applied', undo: practiceUndo },
+    { ...practiceCard, id: 'n1', state: 'applied', undo: longNote },
+  ] }] } } });
+  assert.deepEqual(loadChatState().threads.general.entries[0].changes, [
+    { ...practiceCard, state: 'applied', undo: practiceUndo },
+    { ...practiceCard, id: 'n1', state: 'applied' },
+  ]);
 });
 
 it('opens a problem conversation from a row and follows the problem a timer starts on', async () => {

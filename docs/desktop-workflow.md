@@ -14,7 +14,7 @@ The practice panel uses the Notes workspace's Markdown editor. Choose **Insert T
 
 After an answer, choose **Draft note from this chat**. LCT uses questions and follow-ups from the current visit. When reopening a problem before asking a new question, **Draft note from chat history** uses its earlier conversation. Review the suggested change in chat and confirm it, then choose **View problem note**. If the assistant returns a text draft, **Add to note draft** places it after your handwritten text for editing and saving. LeetCode editor contents and account credentials stay outside the chat context.
 
-Sign in to LeetCode inside LCT to reuse the site's persistent login cookies when you reopen a problem or restart the app. LeetCode controls when its session expires. Chrome and Safari keep their own sign-in sessions. Starting another sign-in replaces an unfinished sign-in window. Use **Open in system browser** for a sign-in method that requires an external browser. The web version opens problem links in a browser tab.
+Sign in to LeetCode inside LCT to reuse the site's persistent login cookies when you reopen a problem or restart the app. LeetCode controls when its session expires. Chrome and Safari keep their own sign-in sessions. A sign-in window closes when the sign-in returns to LeetCode, and the problem page reloads signed in. Starting another sign-in replaces an unfinished sign-in window. Use **Open in system browser** for a sign-in method that requires an external browser. The embedded page supports `leetcode.com`. Problem links to other LeetCode sites, such as `leetcode.cn`, open in the system browser. The web version opens problem links in a browser tab.
 
 ## Workspaces
 

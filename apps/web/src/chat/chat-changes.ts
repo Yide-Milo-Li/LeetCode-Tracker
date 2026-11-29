@@ -22,8 +22,8 @@ export interface ChatChange extends ChatActionProposal {
   /** The server applied this change under full access. */
   automatic?: boolean;
   /**
-   * What takes the applied change back. Held for this session only: it can carry a whole note,
-   * and the longer ago a change was made the less likely an undo still applies cleanly.
+   * What takes the applied change back. Stored with the conversation unless it is large, since
+   * it can carry a whole note. The server refuses it once the data has changed again.
    */
   undo?: ChatUndo;
 }

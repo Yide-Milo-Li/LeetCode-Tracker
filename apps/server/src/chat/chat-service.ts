@@ -418,8 +418,8 @@ export class ChatService {
           } else if (changes >= MAX_ACTIONS_PER_ANSWER) {
             content = `ACTION_LIMIT: One answer can handle at most ${MAX_ACTIONS_PER_ANSWER} changes. Ask the user to make another request for the rest.`;
           } else {
-            // Replacing a note section discards the user's own text, and its undo lives only in
-            // memory, so it is shown for confirmation even with full access.
+            // Replacing a note section discards the user's own text, and the undo of a long
+            // note is not stored, so it is shown for confirmation even with full access.
             const direct = fullAccess && !replacesNoteSection(call);
             content = await this.runAction(call, emit, direct ? assertActiveRequest : undefined);
             if (content.startsWith(AWAITING_CONFIRMATION) || content.startsWith(ACTION_APPLIED)) changes += 1;
@@ -706,11 +706,8 @@ export class ChatService {
     try {
       await this.ctx.writeLock.runGroup(async () => {
         if (undo.kind === 'practices') {
-          for (const { id, revision } of undo.records) {
-            const current = await application.practice.read({}, { id });
-            if (current.status !== 'active' || current.revision !== revision) throw stale();
-          }
-          for (const { id, revision } of undo.records) await application.practice.revoke({ expectedRevision: revision }, { id });
+          // One transaction: a record edited or revoked since refuses the whole undo.
+          await application.practice.revokeMany(undo.records.map(({ id, revision }) => ({ id, expectedRevision: revision })));
         } else if (undo.kind === 'note') {
           await application.notes.save({ content: undo.content, expectedContentHash: undo.expectedContentHash }, { frontendId: undo.frontendId });
         } else if (undo.kind === 'favorites') {

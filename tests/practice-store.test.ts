@@ -78,6 +78,35 @@ describe('PracticeStore & Progress Ingestion', () => {
     assert.equal(activeList.items[0].id, record2.id);
   });
 
+  it('revokes several practice records together or not at all', async () => {
+    const { store } = createSeedStore();
+    const first = await store.createPracticeRecord({ questionFrontendId: '1', completed: true, practicedAt: '2026-09-08' });
+    const second = await store.createPracticeRecord({ questionFrontendId: '2', completed: true, practicedAt: '2026-09-08' });
+    const active = () => store.queryPracticeRecords({ status: 'active' }).total;
+
+    // The first record is revoked inside the transaction before the second is refused.
+    await assert.rejects(store.revokePracticeRecords([
+      { id: first.id, expectedRevision: first.revision },
+      { id: second.id, expectedRevision: second.revision + 1 },
+    ]), /changed/);
+    assert.equal(active(), 2);
+    assert.equal(store.getPracticeRecord(first.id)!.revision, first.revision);
+    await assert.rejects(store.revokePracticeRecords([
+      { id: first.id, expectedRevision: first.revision },
+      { id: 'missing', expectedRevision: 1 },
+    ]), /not found or already revoked/);
+    assert.equal(active(), 2);
+
+    await store.revokePracticeRecords([
+      { id: first.id, expectedRevision: first.revision },
+      { id: second.id, expectedRevision: second.revision },
+    ]);
+    assert.equal(active(), 0);
+    // The write queue is usable after a rolled-back batch.
+    const next = await store.createPracticeRecord({ questionFrontendId: '3', completed: true, practicedAt: '2026-09-09' });
+    assert.equal(next.status, 'active');
+  });
+
   it('evaluates progress snapshot import preview correctly for insert and unchanged', () => {
     const { store } = createSeedStore();
 

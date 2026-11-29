@@ -1,6 +1,6 @@
 // A native webview has its own keyboard focus. Request the practice toolbar's chat action
 // through a navigation the host cancels, without granting the site a native command.
-if (['leetcode.com', 'leetcode.cn'].includes(location.hostname)) {
+if (location.hostname === 'leetcode.com') {
   let lastControl;
   document.addEventListener('focusin', event => {
     if (event.target instanceof HTMLElement && event.target !== document.body) lastControl = event.target;
@@ -27,7 +27,7 @@ if (['leetcode.com', 'leetcode.cn'].includes(location.hostname)) {
     if (!link) return;
     let url;
     try { url = new URL(link.href, location.href); } catch { return; }
-    if (url.protocol !== 'https:' || ['leetcode.com', 'leetcode.cn'].includes(url.hostname)) return;
+    if (url.protocol !== 'https:' || url.hostname === 'leetcode.com') return;
     event.preventDefault();
     event.stopImmediatePropagation();
     location.assign('https://lct-shortcut.invalid/open?url=' + encodeURIComponent(url.href));

@@ -101,6 +101,7 @@ import {
   type PreparedPracticeInsert,
   updatePracticeRecordTransaction,
   revokePracticeRecordTransaction,
+  revokePracticeRecordRow,
   getPracticeStatistics,
 } from './practice-store.ts';
 
@@ -518,6 +519,27 @@ export class CatalogStore {
 
       revokePracticeRecordTransaction(this.db, id, existing.questionId);
       return this.getPracticeRecord(id)!;
+    });
+  }
+
+  /**
+   * Revoke several active records in one transaction: either all are revoked or none is.
+   *
+   * @throws PracticeConflictError when a record's revision differs from `expectedRevision`.
+   * @throws Error when a record is missing or already revoked.
+   */
+  public async revokePracticeRecords(records: Array<{ id: string; expectedRevision: number }>): Promise<void> {
+    return this.protectedTransaction(() => {
+      for (const { id, expectedRevision } of records) {
+        const existing = this.getPracticeRecord(id);
+        if (!existing || existing.status === 'revoked') {
+          throw new Error(`Practice record '${id}' not found or already revoked.`);
+        }
+        if (expectedRevision !== existing.revision) {
+          throw new PracticeConflictError('RECORD_REVISION_MISMATCH', 'This practice record changed. Reload it before revoking.');
+        }
+        revokePracticeRecordRow(this.db, id, existing.questionId);
+      }
     });
   }
 

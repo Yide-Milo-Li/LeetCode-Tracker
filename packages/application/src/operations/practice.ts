@@ -162,6 +162,25 @@ export function createPracticeOperations(context: ApplicationContext) {
     }
   };
 
+  /**
+   * Revoke several records as one unit, each at its expected revision. Nothing is revoked
+   * unless every record is still active and unchanged.
+   */
+  const revokeMany = async (records: Array<{ id: string; expectedRevision: number }>) => {
+    try {
+      await writeLock.run(() => store.revokePracticeRecords(records));
+    } catch (err) {
+      if (err instanceof PracticeConflictError) {
+        return fail(409, { error: err.code, message: err.message });
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes('not found or already revoked')) {
+        return fail(404, { error: 'RECORD_NOT_FOUND', message });
+      }
+      return fail(500, { error: 'STORAGE_ERROR', message });
+    }
+  };
+
   /** stats: validates input and preserves existing business rules. */
   const stats = async (input: unknown = {}) => {
     const stats = store.getPracticeStats();
@@ -183,5 +202,5 @@ export function createPracticeOperations(context: ApplicationContext) {
   };
 
   const noteHistory = async (questionId: string) => notePracticeHistory(store.db, questionId);
-  return { noteHistory, create, createMany, query, read, update, revoke, stats, byOperation, fingerprintForOperation };
+  return { noteHistory, create, createMany, query, read, update, revoke, revokeMany, stats, byOperation, fingerprintForOperation };
 }

@@ -46,6 +46,18 @@ export const CHAT_STORED_ENTRIES = 80;
 export const MAX_THREADS = 50;
 /** A conversation not used for this long is dropped. */
 export const THREAD_IDLE_MS = 30 * 24 * 60 * 60 * 1000;
+/**
+ * Largest undo stored with a conversation, as JSON characters. An undo of a note change holds
+ * the whole earlier note; a longer one stays in memory and ends with the session.
+ */
+export const UNDO_STORED_CHARS = 20_000;
+const UNDO_KINDS = ['practices', 'note', 'favorites', 'goal-lists'];
+
+/** A stored undo that still looks like one. The server validates it in full and refuses it when the data moved on. */
+function readUndo(value: unknown): ChatChange['undo'] | undefined {
+  const kind = (value as { kind?: unknown } | null)?.kind;
+  return value && typeof value === 'object' && typeof kind === 'string' && UNDO_KINDS.includes(kind) ? value as ChatChange['undo'] : undefined;
+}
 
 function readEntries(value: unknown): ChatEntry[] {
   if (!Array.isArray(value)) return [];
@@ -71,10 +83,13 @@ function readChanges(value: unknown[]): ChatChange[] {
     return !!raw && typeof raw.id === 'string' && typeof raw.name === 'string' && typeof raw.state === 'string'
       && !!raw.args && typeof raw.args === 'object' && !!labels
       && ['problems', 'folders', 'lists'].every(kind => !!labels[kind] && typeof labels[kind] === 'object');
-  }).map(({ undo: _undo, ...change }) => change.state === 'applying' ? { ...change, state: 'pending' }
-    // The change itself was applied; only whether its undo went through is unknown.
-    : change.state === 'undoing' ? { ...change, state: 'applied' }
-    : change);
+  }).map(({ undo: stored, ...change }) => {
+    // Only an applied change can be taken back, including one whose undo was in flight: the
+    // change itself was applied, and only whether its undo went through is unknown.
+    const undo = change.state === 'applied' || change.state === 'undoing' ? readUndo(stored) : undefined;
+    if (change.state === 'applying') return { ...change, state: 'pending' as const };
+    return { ...change, ...(change.state === 'undoing' ? { state: 'applied' as const } : {}), ...(undo ? { undo } : {}) };
+  });
 }
 
 function readRef(value: unknown): ChatThreadRef | null {
@@ -152,14 +167,15 @@ export function loadChatState(now = Date.now()): ChatState {
 /**
  * An entry as it is stored. A decided proposal no longer shows or sends the text it would have
  * written, which for a note can be tens of thousands of characters, so that text is left out.
- * Undo details stay in memory: they can hold a whole earlier note, and an undo is for a change
- * just made.
+ * Undo details are stored up to {@link UNDO_STORED_CHARS}, so a change can still be taken back
+ * after a restart; the server refuses an undo once the data has changed again.
  */
 function storedEntry({ reading: _reading, ...entry }: ChatEntry): ChatEntry {
   if (!entry.changes) return entry;
   return {
     ...entry,
-    changes: entry.changes.map(({ undo: _undo, ...change }) => {
+    changes: entry.changes.map(({ undo, ...rest }) => {
+      const change = undo && JSON.stringify(undo).length <= UNDO_STORED_CHARS ? { ...rest, undo } : rest;
       if (!isDecided(change) || typeof change.args.content !== 'string') return change;
       const { content: _content, ...args } = change.args;
       return { ...change, args };

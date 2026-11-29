@@ -26,14 +26,16 @@ fn standard_https(url: &Url) -> bool {
         && url.password().is_none()
 }
 
+/// The embedded view supports leetcode.com only. Links to other LeetCode sites open in the
+/// system browser.
 fn leetcode(url: &Url) -> bool {
-    standard_https(url) && matches!(url.host_str(), Some("leetcode.com" | "leetcode.cn"))
+    standard_https(url) && url.host_str() == Some("leetcode.com")
 }
 
 fn sign_in(url: &Url) -> bool {
     standard_https(url)
         && match url.host_str() {
-            Some("leetcode.com" | "leetcode.cn") => url.path().starts_with("/accounts/"),
+            Some("leetcode.com") => url.path().starts_with("/accounts/"),
             Some("github.com") => {
                 url.path() == "/login"
                     || url.path().starts_with("/login/")
@@ -66,6 +68,12 @@ fn embedded_frame(url: &Url) -> bool {
             Some("player.vimeo.com") => url.path().starts_with("/video/"),
             _ => false,
         }
+}
+
+/// A sign-in popup that returns to LeetCode proper has finished: the site sends the browser
+/// there only after it set the session.
+fn sign_in_finished(url: &Url) -> bool {
+    leetcode(url) && !sign_in(url)
 }
 
 /// Where the practice view may load: LeetCode, its sign-in pages and the frames they embed.
@@ -167,10 +175,18 @@ pub async fn practice_open(app: AppHandle, url: String, viewport: Viewport) -> R
             close_sign_in(&popup_app);
             let label = format!("{SIGN_IN}-{}", SIGN_IN_COUNT.fetch_add(1, Ordering::Relaxed));
             // WebKit needs the opener's window features for a federated sign-in callback.
+            let done_app = popup_app.clone();
+            let done_label = label.clone();
             let popup = WebviewWindowBuilder::new(&popup_app, label, WebviewUrl::External(target))
                 .window_features(features)
                 .title("LeetCode")
-                .on_navigation(allowed)
+                .on_navigation(move |next| {
+                    if sign_in_finished(next) {
+                        finish_sign_in(&done_app, &done_label);
+                        return false;
+                    }
+                    allowed(next)
+                })
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .build();
             match popup {
@@ -283,6 +299,24 @@ fn close_sign_in(app: &AppHandle) {
     }
 }
 
+/// Close a finished sign-in popup and reload the practice page so it shows the signed-in
+/// session. Neither platform closes the popup reliably when the page asks, so the host does it.
+/// The work waits until the popup's navigation callback has returned.
+fn finish_sign_in(app: &AppHandle, label: &str) {
+    let handle = app.clone();
+    let label = label.to_owned();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(popup) = handle.get_webview_window(&label) {
+            let _ = popup.destroy();
+        }
+        if let Some(view) = handle.get_webview(LABEL) {
+            if let Ok(current) = view.url() {
+                let _ = view.navigate(current);
+            }
+        }
+    });
+}
+
 /// A link the page script routed here because it leaves LeetCode. Pages the view may load
 /// still open in place, such as a sign-in provider; every other HTTPS link opens in the system
 /// browser. Navigation waits until the current navigation callback has returned.
@@ -321,9 +355,10 @@ mod tests {
     fn location_exposes_only_a_trusted_problem_link() {
         for (url, expected) in [
             (
-                "https://leetcode.cn/problems/two-sum/submissions/123/?from=x#code",
-                Some("https://leetcode.cn/problems/two-sum/"),
+                "https://leetcode.com/problems/two-sum/submissions/123/?from=x#code",
+                Some("https://leetcode.com/problems/two-sum/"),
             ),
+            ("https://leetcode.cn/problems/two-sum/", None),
             (
                 "https://leetcode.com/accounts/login/?next=/problems/test/",
                 None,
@@ -367,12 +402,13 @@ mod tests {
     fn practice_starts_only_on_problem_pages() {
         for value in [
             "https://leetcode.com/problems/two-sum/",
-            "https://leetcode.cn/problems/two-sum/description/",
+            "https://leetcode.com/problems/two-sum/description/",
         ] {
             assert!(problem_url(value).is_ok());
         }
         for value in [
             "https://leetcode.com/",
+            "https://leetcode.cn/problems/two-sum/",
             "https://leetcode.com/problems/",
             "https://github.com/problems/test/",
             "https://leetcode.com.evil.test/problems/test/",
@@ -381,6 +417,60 @@ mod tests {
             "http://leetcode.com/problems/test/",
         ] {
             assert!(problem_url(value).is_err());
+        }
+    }
+
+    #[test]
+    fn sign_in_pages_are_limited_and_finish_on_the_site_proper() {
+        for value in [
+            "https://leetcode.com/accounts/login/?next=/problems/two-sum/",
+            "https://leetcode.com/accounts/github/login/callback/?code=synthetic",
+            "https://github.com/login",
+            "https://github.com/login/oauth/authorize?client_id=synthetic",
+            "https://github.com/sessions/two-factor/app",
+            "https://github.com/session",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+        ] {
+            let url = Url::parse(value).unwrap();
+            assert!(sign_in(&url), "{value}");
+            assert!(!sign_in_finished(&url), "{value}");
+        }
+        for value in [
+            "https://github.com/synthetic/repository",
+            "https://github.com/loginx",
+            "https://leetcode.cn/accounts/login/",
+            "https://accounts.google.com.evil.test/",
+            "http://github.com/login",
+        ] {
+            let url = Url::parse(value).unwrap();
+            assert!(!sign_in(&url), "{value}");
+            assert!(!sign_in_finished(&url), "{value}");
+        }
+        for value in [
+            "https://leetcode.com/",
+            "https://leetcode.com/problems/two-sum/",
+        ] {
+            assert!(sign_in_finished(&Url::parse(value).unwrap()), "{value}");
+        }
+    }
+
+    #[test]
+    fn only_plain_links_off_leetcode_leave_the_view() {
+        for (value, stays) in [
+            ("https://leetcode.com/discuss/", true),
+            ("https://github.com/login", true),
+            ("https://leetcode.cn/problems/two-sum/", false),
+            ("https://en.wikipedia.org/wiki/Graph", false),
+        ] {
+            assert_eq!(allowed(&Url::parse(value).unwrap()), stays, "{value}");
+        }
+        for value in [
+            "http://example.test/",
+            "https://user@example.test/",
+            "https://example.test:8443/",
+            "file:///C:/synthetic",
+        ] {
+            assert!(!standard_https(&Url::parse(value).unwrap()), "{value}");
         }
     }
 
