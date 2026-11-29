@@ -13,6 +13,12 @@ import http from 'node:http';
 const SITE_PORT = 38917;
 const SITE = `http://127.0.0.1:${SITE_PORT}`;
 
+// The migration spec runs in the same profile and has its own catalog entries.
+const problems = [
+  { id: '990001', title: 'Two Sum', difficulty: 'Easy', tags: ['Array'], titleSlug: 'two-sum', url: SITE + '/problems/two-sum/' },
+  { id: '990002', title: 'Add Two Numbers', difficulty: 'Medium', tags: ['Linked List'], titleSlug: 'add-two-numbers', url: SITE + '/problems/add-two-numbers/' },
+];
+
 describe('embedded LeetCode practice', () => {
   let site;
   before(async () => {
@@ -31,7 +37,7 @@ describe('embedded LeetCode practice', () => {
     // One pass through the workspace is a single script; the driver's default allows it 30 seconds.
     await browser.setTimeout({ script: 100000 });
     await browser.waitUntil(async () => (await browser.execute(() => window.__TAURI_INTERNALS__?.invoke('get_desktop_status')))?.state === 'ready');
-    await browser.execute(async (site) => {
+    await browser.execute(async (problems) => {
       const core = window.__TAURI_INTERNALS__;
       async function post(path, data) {
         const result = await core.invoke('api_request', { method: 'POST', path: '/api/v1' + path,
@@ -39,20 +45,21 @@ describe('embedded LeetCode practice', () => {
         if (result.status !== 200) throw new Error('Could not prepare test catalog: ' + result.status);
         return JSON.parse(result.body);
       }
-      const problems = [
-        { id: '1', title: 'Two Sum', difficulty: 'Easy', tags: ['Array'], titleSlug: 'two-sum', url: site + '/problems/two-sum/' },
-        { id: '2', title: 'Add Two Numbers', difficulty: 'Medium', tags: ['Linked List'], titleSlug: 'add-two-numbers', url: site + '/problems/add-two-numbers/' },
-      ];
       const preview = await post('/imports/preview', { content: problems.map(problem => JSON.stringify(problem)).join('\n') });
       await post('/imports', { previewId: preview.previewId });
-    }, SITE);
+    }, problems);
+    // The native API import does not refresh the catalog already loaded by the renderer.
+    await browser.refresh();
     await browser.execute(() => { location.hash = '#problems'; });
-    await browser.waitUntil(() => browser.execute(() => !!document.querySelector('a[data-practice-id="1"]')));
+    await browser.waitUntil(() => browser.execute(
+      (problem) => document.querySelector(`a[data-practice-id="${problem.id}"]`)?.href === problem.url,
+      problems[0],
+    ), { timeoutMsg: 'The local practice fixture is missing from the catalog' });
     const widths = [1280, 1600];
     // The embedded driver's window lookup only supports single-webview windows, and once a native
     // child has opened and closed it no longer reaches the renderer. Run every width in one script
     // in the main renderer and return the results after the last child has closed.
-    const results = await browser.executeAsync(async (widths, done) => {
+    const results = await browser.executeAsync(async (widths, [firstProblem, secondProblem], done) => {
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       let waiting = 'the workspace to open';
       async function until(read) {
@@ -76,7 +83,8 @@ describe('embedded LeetCode practice', () => {
         await until(() => Math.abs(window.innerWidth - width) <= 20).catch(() => {});
         let result;
         const run = async () => {
-          const link = document.querySelector('a[data-practice-id="1"]');
+          const link = document.querySelector(`a[data-practice-id="${firstProblem.id}"]`);
+          if (link?.href !== firstProblem.url) throw new Error('The first practice link must point to the local fixture');
           link.click();
           const dialog = await until(() => document.querySelector('dialog.practice-workspace[open]'));
           const page = dialog.querySelector('.practice-page');
@@ -84,7 +92,7 @@ describe('embedded LeetCode practice', () => {
           const child = await until(getPage);
           const chrome = dialog.querySelector('header');
           const toggle = chrome.querySelector('[data-practice-chat-toggle]');
-          const onProblem = await until(async () => (await window.__TAURI__.core.invoke('practice_location')) === link.href);
+          const onProblem = await until(async () => (await window.__TAURI__.core.invoke('practice_location')) === firstProblem.url);
           const nativeWindow = window.__TAURI__.window.getCurrentWindow();
           async function toolbarClear() {
             const [host, size, position] = await Promise.all([nativeWindow.innerSize(), child.size(), child.position()]);
@@ -179,18 +187,18 @@ describe('embedded LeetCode practice', () => {
             await until(toolbarClear);
           }
           const title = chrome.querySelector('.practice-title');
-          async function move(back, slug, expectedTitle) {
-            const expectedUrl = new URL(`/problems/${slug}/`, link.href).href;
+          async function move(back, problem) {
+            const expectedTitle = `#${problem.id} ${problem.title}`;
             await window.__TAURI__.core.invoke('practice_test_history', { back });
             await until(async () => {
               const url = await window.__TAURI__.core.invoke('practice_location');
-              if (url !== expectedUrl || !title.textContent.includes(expectedTitle)) {
-                throw new Error(`Expected ${expectedTitle} at ${expectedUrl}, saw ${title.textContent} at ${url}`);
+              if (url !== problem.url || !title.textContent.includes(expectedTitle)) {
+                throw new Error(`Expected ${expectedTitle} at ${problem.url}, saw ${title.textContent} at ${url}`);
               }
               return true;
             });
           }
-          await move(false, 'add-two-numbers', '#2 Add Two Numbers');
+          await move(false, secondProblem);
           const secondNote = await until(noteField);
           if (secondNote.value === draft) throw new Error('Draft appeared on the wrong problem');
           const saved = secondNote.value.trimEnd() === 'Carry the one.' ? 'Check the last carry.\n' : 'Carry the one.\n';
@@ -198,11 +206,11 @@ describe('embedded LeetCode practice', () => {
           (await until(() => secondNote.closest('.practice-note-editor').querySelector('footer button:not(:disabled)'))).click();
           await until(async () => {
             const response = await window.__TAURI__.core.invoke('api_request', {
-              method: 'GET', path: '/api/v1/notes/2', headers: {}, body: null,
+              method: 'GET', path: `/api/v1/notes/${secondProblem.id}`, headers: {}, body: null,
             });
             return JSON.parse(response.body).note?.content === saved;
           });
-          await move(true, 'two-sum', '#1 Two Sum');
+          await move(true, firstProblem);
           if ((await until(noteField)).value !== draft) throw new Error('Back lost the first draft');
           edit(noteField(), initialText);
           if (pin) {
@@ -247,7 +255,7 @@ describe('embedded LeetCode practice', () => {
         if (result.error) break;
       }
       done(results);
-    }, widths);
+    }, widths, problems);
     for (const [index, result] of results.entries()) {
       assert.ok(!result.error, result.error);
       assert.equal(result.onProblem, true);
