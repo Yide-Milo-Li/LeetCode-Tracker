@@ -152,7 +152,7 @@ describe('embedded LeetCode practice', () => {
           await until(() => firstNote.value.includes('##'));
           edit(firstNote, 'Complement');
           firstNote.setSelectionRange(0, firstNote.value.length);
-          editor.querySelector('button[aria-label="Bold"]').click();
+          (await until(() => editor.querySelector('button[aria-label="Bold"], button[aria-label="粗体"]'))).click();
           await until(() => firstNote.value === '**Complement**');
           const views = editor.querySelectorAll('.nw-view-btn');
           views[1].click();
@@ -172,10 +172,25 @@ describe('embedded LeetCode practice', () => {
           if (wide) await until(toolbarClear);
           const draft = initialText + '\nCheck the complement.';
           edit(firstNote, draft);
+          // At narrow widths the Note tab hides the native page until the reader enables split view.
+          const pin = wide ? null : chrome.querySelector('button[aria-pressed]');
+          if (pin) {
+            pin.click();
+            await until(toolbarClear);
+          }
           const title = chrome.querySelector('.practice-title');
-          const move = back => window.__TAURI__.core.invoke('practice_test_history', { back });
-          await move(false);
-          await until(() => title.textContent.includes('#2 Add Two Numbers'));
+          async function move(back, slug, expectedTitle) {
+            const expectedUrl = new URL(`/problems/${slug}/`, link.href).href;
+            await window.__TAURI__.core.invoke('practice_test_history', { back });
+            await until(async () => {
+              const url = await window.__TAURI__.core.invoke('practice_location');
+              if (url !== expectedUrl || !title.textContent.includes(expectedTitle)) {
+                throw new Error(`Expected ${expectedTitle} at ${expectedUrl}, saw ${title.textContent} at ${url}`);
+              }
+              return true;
+            });
+          }
+          await move(false, 'add-two-numbers', '#2 Add Two Numbers');
           const secondNote = await until(noteField);
           if (secondNote.value === draft) throw new Error('Draft appeared on the wrong problem');
           const saved = secondNote.value.trimEnd() === 'Carry the one.' ? 'Check the last carry.\n' : 'Carry the one.\n';
@@ -187,14 +202,10 @@ describe('embedded LeetCode practice', () => {
             });
             return JSON.parse(response.body).note?.content === saved;
           });
-          await move(true);
-          await until(() => title.textContent.includes('#1 Two Sum'));
+          await move(true, 'two-sum', '#1 Two Sum');
           if ((await until(noteField)).value !== draft) throw new Error('Back lost the first draft');
           edit(noteField(), initialText);
-          if (!wide) {
-            const pin = chrome.querySelector('button[aria-pressed]');
-            pin.click();
-            await until(toolbarClear);
+          if (pin) {
             pin.click();
             await until(() => page.getBoundingClientRect().width === 0);
           }
