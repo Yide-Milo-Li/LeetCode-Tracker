@@ -37,6 +37,16 @@ const NOTE_CONTEXT_CHARS = 8000;
 const TOOL_RESULT_CHARS = 12_000;
 /** Model turns that may end in tool calls before the model is told to answer with what it has. */
 const MAX_TOOL_ROUNDS = 6;
+/**
+ * Read-tool calls run from one model turn; the rest are answered with a limit notice. Change
+ * tools have their own per-answer limit.
+ */
+export const MAX_LOOKUPS_PER_ROUND = 8;
+/**
+ * Read-tool output one answer may collect. Every round resends all earlier results, so this
+ * bounds what each provider request carries, and so the cost of one answer.
+ */
+export const TOOL_RESULT_BUDGET_CHARS = 48_000;
 
 /**
  * Read tools the model may call. `tracker_status` is left out because it reports the profile's
@@ -102,7 +112,7 @@ const ACTIONS_INSTRUCTION = `- Use a change tool only when the user asked for th
 - Any other change (editing today's plan, deleting or editing records, strategies, settings) is outside what you can do: say so, and tell the user where in the app to do it.`;
 
 const CONFIRM_ACTIONS_INSTRUCTION = '- You can propose four kinds of change using the available change tools. A proposal shows a card and writes only if the user confirms it. Say in one sentence what the card will do. Report a change as saved only when the conversation shows it was applied.';
-const FULL_ACCESS_INSTRUCTION = '- Full access is on for this request. The available change tools save immediately without a confirmation card. Report a change as saved only if its tool result says ACTION_APPLIED. Never repeat an applied change in the same answer.';
+const FULL_ACCESS_INSTRUCTION = '- Full access is on for this request. The available change tools save immediately without a confirmation card, except that replacing a note section shows a card. Report a change as saved only if its tool result says ACTION_APPLIED. Never repeat an applied change in the same answer.';
 
 /** Successful tool result codes, used to count changes against the per-answer limit. */
 const AWAITING_CONFIRMATION = 'AWAITING_CONFIRMATION';
@@ -115,6 +125,16 @@ const NO_TOOLS_INSTRUCTION = '- You cannot read other tracker data and you canno
 type JsonObject = Record<string, unknown>;
 const record = (value: unknown): JsonObject | null =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : null;
+
+/** Whether a call asks to replace a note section; unreadable arguments are rejected later. */
+function replacesNoteSection(call: ChatToolCall): boolean {
+  if (call.name !== 'tracker_patch_note') return false;
+  try {
+    return record(JSON.parse(call.arguments))?.mode === 'replace';
+  } catch {
+    return false;
+  }
+}
 
 /** Why a proposal could not be applied; `status` is the HTTP status the route answers with. */
 export class ChatActionError extends Error {
@@ -182,6 +202,11 @@ export interface ChatServiceContext {
   assistant: ILLMAssistant;
   /** The profile's write lock; a confirmed change runs under it like every other write. */
   writeLock: AsyncLock;
+  /**
+   * Called after a full-access answer saved a change. The stream route is not observed as a
+   * write, so this is how automatic device sync learns about it.
+   */
+  onLocalWrite?: () => void;
 }
 
 export class ChatService {
@@ -213,7 +238,8 @@ export class ChatService {
       ...spec, description: `Propose this change: ${spec.description} The user sees a card; nothing is written until they confirm.`,
     }));
     this.fullAccessActionSpecs = actionSpecs.map(spec => ({
-      ...spec, description: `${spec.description} This change is saved immediately when the tool succeeds.`,
+      ...spec, description: `${spec.description} This change is saved immediately when the tool succeeds.${
+        spec.name === 'tracker_patch_note' ? ' Replacing a section still shows the user a card to confirm.' : ''}`,
     }));
   }
 
@@ -307,9 +333,11 @@ export class ChatService {
           { tools: [] as ChatToolSpec[], rules: [NO_TOOLS_INSTRUCTION] },
         ];
       let offer = 0;
+      let retriedOffer = false;
       const steps: ChatToolStep[] = [];
       let delivered = false;
       let changes = 0;
+      let resultChars = 0;
       const system = () => [
         SYSTEM_INSTRUCTION,
         `${hint ? 'Use' : 'Fallback language:'} ${lang === 'zh' ? 'Chinese' : 'English'} for the response and every link label, unless the user requests or uses another language.${request.dataAccess !== false && request.page ? ' Current page: #' + request.page + '.' : ''}`,
@@ -344,10 +372,17 @@ export class ChatService {
           });
         } catch (error) {
           // A gateway or model that rejects tool definitions can still answer with fewer of them:
-          // first without the change tools, whose schemas ask the most, then without any.
-          const retry = round === 0 && offer < offers.length - 1 && !delivered && !signal.aborted
+          // first without the change tools, whose schemas ask the most, then without any. A
+          // failure that is not a refusal, such as a dropped connection, first gets one more try
+          // with the same tools, so a brief outage does not cost the answer its lookups.
+          const unavailable = round === 0 && !delivered && !signal.aborted
             && error instanceof LLMError && error.code === 'CHAT_UNAVAILABLE';
-          if (!retry) throw error;
+          if (unavailable && !error.requestRejected && !retriedOffer) {
+            retriedOffer = true;
+            round -= 1;
+            continue;
+          }
+          if (!unavailable || offer >= offers.length - 1) throw error;
           offer += 1;
           round -= 1;
           continue;
@@ -361,20 +396,32 @@ export class ChatService {
           throw new LLMError('CHAT_UNAVAILABLE', 'The AI provider kept requesting data instead of answering. Try again.', 503);
         }
         steps.push({ role: 'assistant', toolCalls: result.toolCalls, replay: result.replay });
+        let lookups = 0;
         for (const call of result.toolCalls) {
           // Only what this turn offered runs; with data access off that is nothing at all.
           const offered = tools.find(spec => spec.name === call.name);
           let content: string;
+          // Every call still gets a result: providers reject a turn with an unanswered call.
           if (round === MAX_TOOL_ROUNDS) {
             content = 'LOOKUP_LIMIT: No more lookups are available for this answer. Answer now with what you have.';
           } else if (!offered) {
             content = `UNKNOWN_TOOL: ${call.name} is not available.`;
           } else if (!actionSpecs.includes(offered)) {
-            content = await this.runTool(call, emit);
+            if (++lookups > MAX_LOOKUPS_PER_ROUND) {
+              content = `LOOKUP_LIMIT: Only the first ${MAX_LOOKUPS_PER_ROUND} lookups of a turn run. Request this again next turn only if you still need it.`;
+            } else if (resultChars >= TOOL_RESULT_BUDGET_CHARS) {
+              content = 'LOOKUP_LIMIT: This answer has used its lookup budget. Answer now with what you have.';
+            } else {
+              content = await this.runTool(call, emit, TOOL_RESULT_BUDGET_CHARS - resultChars);
+              resultChars += content.length;
+            }
           } else if (changes >= MAX_ACTIONS_PER_ANSWER) {
             content = `ACTION_LIMIT: One answer can handle at most ${MAX_ACTIONS_PER_ANSWER} changes. Ask the user to make another request for the rest.`;
           } else {
-            content = await this.runAction(call, emit, fullAccess ? assertActiveRequest : undefined);
+            // Replacing a note section discards the user's own text, and the undo of a long
+            // note is not stored, so it is shown for confirmation even with full access.
+            const direct = fullAccess && !replacesNoteSection(call);
+            content = await this.runAction(call, emit, direct ? assertActiveRequest : undefined);
             if (content.startsWith(AWAITING_CONFIRMATION) || content.startsWith(ACTION_APPLIED)) changes += 1;
           }
           steps.push({ role: 'tool', callId: call.id, name: call.name, content });
@@ -392,8 +439,10 @@ export class ChatService {
    *
    * Only tools that were offered run; anything else, malformed arguments and tool failures come
    * back as a coded message the model can act on, so one bad call does not end the answer.
+   *
+   * @param remaining Characters left in the answer's lookup budget; the result is cut to fit.
    */
-  private async runTool(call: ChatToolCall, emit: (event: ChatStreamEvent) => void): Promise<string> {
+  private async runTool(call: ChatToolCall, emit: (event: ChatStreamEvent) => void, remaining: number): Promise<string> {
     const spec = this.toolSpecs.find(tool => tool.name === call.name);
     const tool = spec && this.tools.get(spec.name as ChatToolName);
     if (!tool) return `UNKNOWN_TOOL: ${call.name} is not available.`;
@@ -411,8 +460,9 @@ export class ChatService {
     } catch (error) {
       text = toolError(error).content[0]?.text ?? 'MCP_QUERY_FAILED: The lookup failed.';
     }
-    return text.length > TOOL_RESULT_CHARS
-      ? `${text.slice(0, TOOL_RESULT_CHARS)}\n[Cut at ${TOOL_RESULT_CHARS} characters. Ask for a smaller page or a narrower filter to see the rest.]`
+    const limit = Math.min(TOOL_RESULT_CHARS, remaining);
+    return text.length > limit
+      ? `${text.slice(0, limit)}\n[Cut at ${limit} characters. Ask for a smaller page or a narrower filter to see the rest.]`
       : text;
   }
 
@@ -474,6 +524,7 @@ export class ChatService {
       const action = { id: randomUUID(), name: tool.name, args, labels };
       if (assertCanApply) {
         const { undo } = await this.apply(action, assertCanApply);
+        this.ctx.onLocalWrite?.();
         emit({ type: 'action-applied', action, ...(undo ? { undo } : {}) });
         return `${ACTION_APPLIED}: The requested change succeeded. The user can see the result in the conversation.`;
       }
@@ -655,11 +706,8 @@ export class ChatService {
     try {
       await this.ctx.writeLock.runGroup(async () => {
         if (undo.kind === 'practices') {
-          for (const { id, revision } of undo.records) {
-            const current = await application.practice.read({}, { id });
-            if (current.status !== 'active' || current.revision !== revision) throw stale();
-          }
-          for (const { id, revision } of undo.records) await application.practice.revoke({ expectedRevision: revision }, { id });
+          // One transaction: a record edited or revoked since refuses the whole undo.
+          await application.practice.revokeMany(undo.records.map(({ id, revision }) => ({ id, expectedRevision: revision })));
         } else if (undo.kind === 'note') {
           await application.notes.save({ content: undo.content, expectedContentHash: undo.expectedContentHash }, { frontendId: undo.frontendId });
         } else if (undo.kind === 'favorites') {

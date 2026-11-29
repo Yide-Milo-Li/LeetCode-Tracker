@@ -429,26 +429,34 @@ export function updatePracticeRecordTransaction(
  * Revoke an active practice record within a transaction.
  */
 export function revokePracticeRecordTransaction(db: DatabaseSync, id: string, questionId: string): void {
-  const now = Date.now();
   db.exec('BEGIN IMMEDIATE;');
   try {
-    db.prepare(
-      `
-      UPDATE practice_records SET
-        status = 'revoked',
-        revoked_at = ?,
-        updated_at = ?, revision = revision + 1
-      WHERE id = ?
-    `
-    ).run(now, now, id);
-
-    reconcileGoalEvidence(db, questionId, now);
-    incrementPracticeRevision(db);
+    revokePracticeRecordRow(db, id, questionId);
     db.exec('COMMIT;');
   } catch (err) {
     db.exec('ROLLBACK;');
     throw err;
   }
+}
+
+/**
+ * Revoke one record and reconcile goal evidence. The caller owns the transaction, so several
+ * records can be revoked together or not at all.
+ */
+export function revokePracticeRecordRow(db: DatabaseSync, id: string, questionId: string): void {
+  const now = Date.now();
+  db.prepare(
+    `
+    UPDATE practice_records SET
+      status = 'revoked',
+      revoked_at = ?,
+      updated_at = ?, revision = revision + 1
+    WHERE id = ?
+  `
+  ).run(now, now, id);
+
+  reconcileGoalEvidence(db, questionId, now);
+  incrementPracticeRevision(db);
 }
 
 /**

@@ -1,6 +1,6 @@
 # Roadmap
 
-Release 1.5.1 brings the catalog, Favorites and Goal lists into Problems, adds sorting and grouping in Notes, and preserves shared completion evidence across Today and goal lists. Goal and favorite operations remain available to local MCP clients. [Release notes](releases/1.5.1.md) · [Verification](status.md)
+Release 1.6.0 stores AI chat history in the profile database, keeps chat changes reviewable and reversible, and makes the embedded practice view more reliable. The catalog, Favorites and Goal lists remain together in Problems. [Release notes](releases/1.6.0.md) · [Verification](status.md)
 
 ## Desktop distribution: implemented and remaining
 

@@ -7,7 +7,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { CatalogStore } from '../packages/database/src/store.ts';
+import { computeContentHash } from '../packages/database/src/device-sync.ts';
+import { CHAT_THREADS_MAX_STORED, CHAT_THREAD_MAX_CHARS } from '../packages/contracts/src/chat-threads.ts';
 import { buildApp } from '../apps/server/src/app.ts';
 import { LLMAssistant } from '../apps/server/src/llm/assistant.ts';
 import { GeminiProvider } from '../apps/server/src/llm/providers/gemini.ts';
@@ -16,7 +21,8 @@ import { DeepSeekProvider } from '../apps/server/src/llm/providers/deepseek.ts';
 import { ProviderOutputError } from '../apps/server/src/llm/providers/base.ts';
 import { sseData } from '../apps/server/src/llm/providers/sse.ts';
 import { LLMError, type ChatMessage, type ChatToolSpec, type ChatToolStep, type ILLMAssistant, type OpenAITokenSource } from '../apps/server/src/llm/types.ts';
-import { CHAT_ACTION_NAMES, CHAT_TOOL_NAMES } from '../apps/server/src/chat/chat-service.ts';
+import { CHAT_ACTION_NAMES, CHAT_TOOL_NAMES, MAX_LOOKUPS_PER_ROUND, TOOL_RESULT_BUDGET_CHARS } from '../apps/server/src/chat/chat-service.ts';
+import { DeviceSyncService } from '../apps/server/src/sync/sync-service.ts';
 import { contentHash } from '../apps/mcp/src/views.ts';
 import { WRITE_TOOL_NAMES } from '../apps/mcp/src/registrar.ts';
 import type { ChatStreamEvent } from '../packages/contracts/src/chat.ts';
@@ -519,6 +525,18 @@ test('the assistant maps provider failures to stable chat codes without trying o
     (error: unknown) => error instanceof LLMError && error.code === 'CHAT_NOT_CONFIGURED');
 });
 
+test('an unavailable chat answer says whether the provider refused the request', async () => {
+  const single = { provider: 'openai' as const, apiKey: 'sk-synthetic', model: 'gpt-6-luna' };
+  const failure = (respond: () => Promise<Response>) => withFetch(respond, async () =>
+    new LLMAssistant(single).streamChat({ systemInstruction: 's', messages: turns, onDelta: () => {} }).then(() => null, error => error));
+  const refused = await failure(async () => new Response(JSON.stringify({ error: { message: 'Invalid schema for function' } }), { status: 400 }));
+  assert.ok(refused instanceof LLMError && refused.code === 'CHAT_UNAVAILABLE', String(refused));
+  assert.equal(refused.requestRejected, true);
+  const dropped = await failure(async () => { throw new TypeError('fetch failed'); });
+  assert.ok(dropped instanceof LLMError && dropped.code === 'CHAT_UNAVAILABLE', String(dropped));
+  assert.equal(dropped.requestRejected, undefined);
+});
+
 test('the assistant stops a cancelled or stalled chat stream', async () => {
   /** A stream that sends one fragment and then never finishes until its request is aborted. */
   const stalled = async (_url: string, init: RequestInit) => new Response(new ReadableStream<Uint8Array>({
@@ -632,9 +650,11 @@ test('a long lookup result is cut, endless lookups are stopped and a tool refusa
   const looped = events((await post(endless.app, { messages: [{ role: 'user', content: 'loop' }] })).payload);
   assert.deepEqual(looped.at(-1), { type: 'error', error: 'CHAT_UNAVAILABLE', message: 'The AI provider kept requesting data instead of answering. Try again.' });
   assert.equal(endless.calls.length, 8);
-  assert.equal(looped.filter(event => event.type === 'tool').length, 6);
+  // Four cut notes use up the answer's lookup budget; later rounds are refused without a lookup.
+  assert.equal(looped.filter(event => event.type === 'tool').length, 4);
   const lastSteps = endless.calls[7].steps as Array<{ role: string; content?: string }>;
   assert.match(lastSteps.at(-1)!.content!, /^LOOKUP_LIMIT: /);
+  assert.match(lastSteps[9].content!, /^LOOKUP_LIMIT: This answer has used its lookup budget\./);
   // The 14,000-character note came back cut, with a way to get the rest.
   const first = lastSteps[1].content!;
   assert.ok(first.length < 12_200, String(first.length));
@@ -642,8 +662,9 @@ test('a long lookup result is cut, endless lookups are stopped and a tool refusa
   await endless.app.close();
 
   // A provider or gateway that rejects tool definitions still answers without them.
+  const refused = () => new LLMError('CHAT_UNAVAILABLE', 'The AI provider could not answer. Try again.', 503, 'openai', { requestRejected: true });
   const picky = await chatApp(async params => {
-    if (params.tools) throw new LLMError('CHAT_UNAVAILABLE', 'The AI provider could not answer. Try again.', 503, 'openai');
+    if (params.tools) throw refused();
     params.onDelta('Plain answer.');
     return { model: 'm', provider: 'openai', usage };
   });
@@ -654,7 +675,7 @@ test('a long lookup result is cut, endless lookups are stopped and a tool refusa
   assert.match(picky.calls[2].systemInstruction, /You cannot read other tracker data/);
   // A provider that only refuses the change tools keeps the lookups, and the model is told it can only read.
   const readOnly = await chatApp(async params => {
-    if (params.tools?.some(tool => tool.name === 'tracker_patch_note')) throw new LLMError('CHAT_UNAVAILABLE', 'The AI provider could not answer. Try again.', 503, 'openai');
+    if (params.tools?.some(tool => tool.name === 'tracker_patch_note')) throw refused();
     params.onDelta('Read-only answer.');
     return { model: 'm', provider: 'openai', usage };
   });
@@ -664,12 +685,115 @@ test('a long lookup result is cut, endless lookups are stopped and a tool refusa
   assert.match(readOnly.calls[1].systemInstruction, /say that you can only read/);
   assert.doesNotMatch(readOnly.calls[1].systemInstruction, /propose four kinds of change/);
   await readOnly.app.close();
+  // A failure that is not a refusal gets one more try with every tool before any is dropped.
+  let outages = 1;
+  const blip = await chatApp(async params => {
+    if (outages-- > 0) throw new LLMError('CHAT_UNAVAILABLE', 'The AI provider could not answer. Try again.', 503, 'openai');
+    params.onDelta('Back.');
+    return { model: 'm', provider: 'openai', usage };
+  });
+  await post(blip.app, { messages: [{ role: 'user', content: 'hi' }] });
+  assert.deepEqual(blip.calls.map(call => call.tools?.length ?? 0), [CHAT_TOOL_NAMES.length + CHAT_ACTION_NAMES.length, CHAT_TOOL_NAMES.length + CHAT_ACTION_NAMES.length]);
+  // A lasting outage still ends with fewer tools, at the cost of that one extra try.
+  outages = 3;
+  blip.calls.length = 0;
+  await post(blip.app, { messages: [{ role: 'user', content: 'hi' }] });
+  assert.deepEqual(blip.calls.map(call => call.tools?.length ?? 0), [CHAT_TOOL_NAMES.length + CHAT_ACTION_NAMES.length, CHAT_TOOL_NAMES.length + CHAT_ACTION_NAMES.length, CHAT_TOOL_NAMES.length, 0]);
+  await blip.app.close();
   // Other failures, and a failure after text was shown, are not retried.
   const quota = await chatApp(async () => { throw new LLMError('CHAT_QUOTA', 'AI provider quota was exceeded.', 429, 'openai'); });
   await post(quota.app, { messages: [{ role: 'user', content: 'hi' }] });
   assert.equal(quota.calls.length, 1);
   await picky.app.close();
   await quota.app.close();
+});
+
+test('one turn runs a bounded number of lookups within the answer budget', async () => {
+  const { app, calls } = await chatApp(async params => {
+    if (!params.steps?.length) {
+      return toolTurn(Array.from({ length: MAX_LOOKUPS_PER_ROUND + 2 }, (_, index) => ({
+        id: `c${index}`, name: 'tracker_get_notes', arguments: '{"frontendIds":["42"],"maxChars":20000}',
+      })));
+    }
+    params.onDelta('Done.');
+    return { model: 'm', provider: 'openai', usage };
+  });
+  await seedProfile(app);
+  const answer = events((await post(app, { messages: [{ role: 'user', content: 'Read note 42 many times.' }] })).payload);
+  assert.equal(answer.at(-1)?.type, 'done');
+
+  const results = (calls[1].steps ?? []).filter(step => step.role === 'tool').map(step => step.content);
+  // Every call gets a result, because providers reject a turn with an unanswered call.
+  assert.equal(results.length, MAX_LOOKUPS_PER_ROUND + 2);
+  const looked = results.filter(content => !content.startsWith('LOOKUP_LIMIT'));
+  assert.equal(answer.filter(event => event.type === 'tool').length, looked.length);
+  assert.ok(looked.length > 0 && looked.length < MAX_LOOKUPS_PER_ROUND, String(looked.length));
+  // What the next request carries stays within the budget, apart from the short cut notices.
+  const carried = looked.reduce((sum, content) => sum + content.length, 0);
+  assert.ok(carried <= TOOL_RESULT_BUDGET_CHARS + 200 * looked.length, String(carried));
+  for (const content of results.slice(looked.length, MAX_LOOKUPS_PER_ROUND)) {
+    assert.match(content, /^LOOKUP_LIMIT: This answer has used its lookup budget\./);
+  }
+  for (const content of results.slice(MAX_LOOKUPS_PER_ROUND)) {
+    assert.match(content, new RegExp(`^LOOKUP_LIMIT: Only the first ${MAX_LOOKUPS_PER_ROUND} lookups of a turn run\\.`));
+  }
+  await app.close();
+});
+
+test('full access still asks before replacing a note section', async () => {
+  let hash = '';
+  const { app, calls } = await chatApp(async params => {
+    if (calls.length === 1) {
+      return toolTurn(['replace', 'append'].map(mode => ({
+        id: mode, name: 'tracker_patch_note',
+        arguments: JSON.stringify({ frontendId: '42', heading: 'Idea', mode, content: `${mode} text.`, expectedContentHash: hash }),
+      })));
+    }
+    params.onDelta('Done.');
+    return { model: 'm', provider: 'openai', usage };
+  });
+  await seedProfile(app);
+  const note = async () => (JSON.parse((await app.inject('/api/v1/notes/42')).payload) as { content?: string; note?: { content: string } });
+  const before = await note();
+  hash = contentHash(before.note?.content ?? before.content ?? '');
+
+  const answer = events((await post(app, { messages: [{ role: 'user', content: 'Rewrite my idea section.' }], writePermission: 'full' })).payload);
+  // The append is saved; the replacement waits on a card.
+  assert.deepEqual(answer.filter(event => event.type === 'action' || event.type === 'action-applied').map(event => event.type), ['action', 'action-applied']);
+  const results = (calls[1].steps ?? []).filter(step => step.role === 'tool').map(step => step.content.split(':')[0]);
+  assert.deepEqual(results, ['AWAITING_CONFIRMATION', 'ACTION_APPLIED']);
+  const after = await note();
+  const content = after.note?.content ?? after.content ?? '';
+  assert.match(content, /append text\./);
+  assert.doesNotMatch(content, /replace text\./);
+  assert.match(content, /Two pointers from both ends\./);
+  assert.match(calls[0].tools?.find(tool => tool.name === 'tracker_patch_note')?.description ?? '', /Replacing a section still shows the user a card/);
+  await app.close();
+});
+
+test('a change saved with full access is reported to automatic sync', async t => {
+  const observed = t.mock.method(DeviceSyncService.prototype, 'observeLocalWrite');
+  const { app, calls } = await chatApp(async params => {
+    if (calls.length === 1) {
+      return toolTurn([{ id: 'practice', name: 'tracker_create_practices', arguments: '{"records":[{"questionFrontendId":"1","completed":true}]}' }]);
+    }
+    params.onDelta('Done.');
+    return { model: 'm', provider: 'openai', usage };
+  });
+  await seedProfile(app);
+  const messages = [{ role: 'user', content: 'Record my solved attempt for #1.' }];
+
+  // A proposal writes nothing, so there is nothing to sync.
+  observed.mock.resetCalls();
+  const proposed = events((await post(app, { messages })).payload);
+  assert.ok(proposed.some(event => event.type === 'action'));
+  assert.equal(observed.mock.callCount(), 0);
+
+  calls.length = 0;
+  const applied = events((await post(app, { messages, writePermission: 'full' })).payload);
+  assert.ok(applied.some(event => event.type === 'action-applied'));
+  assert.equal(observed.mock.callCount(), 1);
+  await app.close();
 });
 
 test('a change the model proposes is shown for confirmation and written only when applied', async () => {
@@ -1218,4 +1342,74 @@ test('the assistant passes tools through and returns the tool calls of the turn'
     assert.ok(result.replay);
     assert.deepEqual(requests[0].tools, [{ type: 'function', function: lookup }]);
   });
+});
+
+test('conversations are stored on the device, outside migration files and the sync content hash', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'chat-threads-'));
+  const store = new CatalogStore(new DatabaseSync(':memory:'), { backupDir: join(dir, 'backups'), skipBackup: true });
+  const app = await buildApp({ store, disableStatic: true, geminiAssistant: stubAssistant(async () => { throw new Error('unused'); }).assistant });
+  t.after(async () => { await app.close(); rmSync(dir, { recursive: true, force: true }); });
+  const read = async () => (await app.inject({ method: 'GET', url: '/api/v1/chat/threads' })).json() as { threads: Array<{ key: string; entries: unknown[] }> };
+  const save = (payload: object) => app.inject({ method: 'PUT', url: '/api/v1/chat/threads', payload });
+  const turn = (content: string) => ({ id: content, role: 'user', content, state: 'done' });
+  const general = (usedAt: number, ...contents: string[]) => ({ key: 'general', entries: contents.map(turn), usedAt });
+  const about = (frontendId: string, usedAt: number) => ({ key: `problem:${frontendId}`, problem: { frontendId, title: `Problem ${frontendId}` }, entries: [turn('Why?')], usedAt });
+  const hash = () => computeContentHash((store.exportMigrationBundle(5) as { tables: Parameters<typeof computeContentHash>[0] }).tables);
+  const observed = t.mock.method(DeviceSyncService.prototype, 'observeLocalWrite');
+
+  assert.deepEqual(await read(), { threads: [] });
+  const before = hash();
+  assert.deepEqual((await save({ upsert: [general(10, 'Plan my week'), about('42', 20)] })).json(), { ok: true });
+  // Most recently used first, each as it was written.
+  assert.deepEqual(await read(), { threads: [about('42', 20), general(10, 'Plan my week')] });
+
+  // One request replaces and deletes; a key that is not stored is ignored.
+  assert.equal((await save({ upsert: [general(30, 'Plan my week', 'And next week?')], remove: ['problem:42', 'problem:7'] })).statusCode, 200);
+  assert.deepEqual(await read(), { threads: [general(30, 'Plan my week', 'And next week?')] });
+
+  // Malformed or oversized conversations are refused whole, including the valid ones beside them.
+  for (const upsert of [
+    [about('1', 40), { key: 'problem:1', entries: [], usedAt: 40 }],
+    [about('1', 40), { key: 'elsewhere', entries: [], usedAt: 40 }],
+    [about('1', 40), { ...about('2', 40), key: 'problem:3' }],
+    [about('1', 40), general(40, 'x'.repeat(CHAT_THREAD_MAX_CHARS))],
+  ]) {
+    const refused = await save({ upsert });
+    assert.equal(refused.statusCode, 400);
+    assert.equal(refused.json().error, 'INVALID_INPUT');
+  }
+  assert.deepEqual((await read()).threads.map(thread => thread.key), ['general']);
+
+  // Conversations are not part of a snapshot: no bundle table, no hash change, no sync notice.
+  const bundle = store.exportMigrationBundle(5);
+  assert.equal('chat_threads' in bundle.tables, false);
+  assert.doesNotMatch(JSON.stringify(bundle), /Plan my week/);
+  assert.equal(hash(), before);
+  assert.equal(observed.mock.callCount(), 0);
+  // Receiving a snapshot or importing a migration file replaces the profile and keeps them.
+  await store.importSnapshotBundle(bundle);
+  assert.deepEqual((await read()).threads.map(thread => thread.key), ['general']);
+
+  // The least recently used conversations beyond the cap are dropped on a write.
+  const many = Array.from({ length: CHAT_THREADS_MAX_STORED + 5 }, (_, index) => about(String(index), 100 + index));
+  assert.equal((await save({ upsert: many.slice(0, CHAT_THREADS_MAX_STORED) })).statusCode, 200);
+  assert.equal((await save({ upsert: many.slice(CHAT_THREADS_MAX_STORED) })).statusCode, 200);
+  const kept = (await read()).threads.map(thread => thread.key);
+  assert.equal(kept.length, CHAT_THREADS_MAX_STORED);
+  assert.equal(kept[0], `problem:${CHAT_THREADS_MAX_STORED + 4}`);
+  // The general conversation and the five oldest problems made room.
+  assert.equal(kept.includes('general') || kept.includes('problem:4'), false);
+  assert.equal(kept.includes('problem:5'), true);
+});
+
+test('a profile opened by this build gains the conversation table without a schema version change', () => {
+  const db = new DatabaseSync(':memory:');
+  new CatalogStore(db, { skipBackup: true });
+  db.exec('DROP TABLE chat_threads');
+  const version = () => (db.prepare('SELECT version FROM schema_version').get() as { version: number }).version;
+  const before = version();
+  // Reopening is what an upgrade from a build without the table looks like.
+  new CatalogStore(db, { skipBackup: true });
+  assert.equal(version(), before);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'chat_threads'").get()!.n, 1);
 });

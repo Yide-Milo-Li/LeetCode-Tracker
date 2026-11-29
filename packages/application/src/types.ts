@@ -42,13 +42,19 @@ export class LLMError extends Error {
   public readonly code: string;
   public readonly status: number;
   public readonly provider?: LLMProviderType;
+  /**
+   * The provider answered the last attempt with a 4xx refusal of the request itself, such as a
+   * rejected tool schema, rather than failing to answer. Unset when unknown.
+   */
+  public readonly requestRejected?: boolean;
 
-  constructor(code: string, message: string, status = 500, provider?: LLMProviderType) {
+  constructor(code: string, message: string, status = 500, provider?: LLMProviderType, options?: { requestRejected?: boolean }) {
     super(message);
     this.name = 'LLMError';
     this.code = code;
     this.status = status;
     this.provider = provider;
+    if (options?.requestRejected) this.requestRejected = true;
   }
 }
 

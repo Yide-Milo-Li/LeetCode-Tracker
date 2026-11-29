@@ -7,18 +7,24 @@
  *
  * The stream can apply changes with full access. `POST /api/v1/chat/actions` applies one change
  * the user confirmed, and `POST /api/v1/chat/actions/undo` can take either kind of change back.
+ *
+ * `GET` and `PUT /api/v1/chat/threads` read and store this device's conversations.
  */
 import type { FastifyInstance } from 'fastify';
 import { chatActionRequestSchema, chatRequestSchema, chatUndoSchema, type ChatStreamEvent } from '../../../../packages/contracts/src/chat.ts';
 import { ChatActionError } from '../chat/chat-service.ts';
 import { LLMError } from '../llm/types.ts';
+import { applicationRoute } from './application-route.ts';
 import type { RouteContext } from './types.ts';
 
 /** Ample for the capped conversation in any encoding, far below the catalog import limit. */
 const CHAT_BODY_LIMIT = 1024 * 1024;
 
-export function registerChatRoutes(app: FastifyInstance, { chat }: RouteContext): void {
+export function registerChatRoutes(app: FastifyInstance, { chat, application }: RouteContext): void {
   app.get('/api/v1/chat/status', async () => chat.status());
+
+  app.get('/api/v1/chat/threads', applicationRoute(() => application.chatThreads.list()));
+  app.put('/api/v1/chat/threads', applicationRoute(request => application.chatThreads.save(request.body)));
 
   app.post('/api/v1/chat/stream', { bodyLimit: CHAT_BODY_LIMIT }, async (request, reply) => {
     const parsed = chatRequestSchema.safeParse(request.body);

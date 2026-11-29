@@ -1,3 +1,7 @@
+/* The page behind would keep its scrollbar, which narrows the workspace and shows beside it. */
+:root:has(.practice-workspace[open]),
+:root:has(.practice-workspace[open]) body { overflow: hidden; }
+
 .practice-workspace[open] {
   position: fixed;
   inset: 0;

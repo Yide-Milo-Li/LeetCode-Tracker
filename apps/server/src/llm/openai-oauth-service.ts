@@ -312,17 +312,28 @@ export class OpenAIOAuthService {
     return this.source;
   }
 
+  /**
+   * Token source for one session. Its hooks write only while it is still the current source: a
+   * refresh that finishes after sign-out, a new sign-in or a profile replacement must not
+   * restore the old token or flag the new session for re-authorization.
+   */
   private buildSource(clientId: string, refreshToken: string, accessToken?: { token: string; expiresAt: number }): OpenAIAccessTokenSource {
-    return new OpenAIAccessTokenSource({ clientId, refreshToken, accessToken }, this.endpoints, this.fetchImpl, {
+    const source: OpenAIAccessTokenSource = new OpenAIAccessTokenSource({ clientId, refreshToken, accessToken }, this.endpoints, this.fetchImpl, {
       // The previous refresh token is already invalid; a lost write would force a new sign-in after restart.
-      onRotate: tokens => this.write({
-        [K.refreshToken]: tokens.refreshToken,
-        ...(tokens.scope !== null ? { [K.grantScope]: tokens.scope } : {}),
-      }),
+      onRotate: tokens => {
+        if (this.source !== source) return;
+        this.write({
+          [K.refreshToken]: tokens.refreshToken,
+          ...(tokens.scope !== null ? { [K.grantScope]: tokens.scope } : {}),
+        });
+      },
       // Readiness is read from this flag on every check, so no configuration reload is needed;
       // a reload here would also cancel the request that is about to report the failure.
-      onReconnectRequired: () => this.write({ [K.reconnectRequired]: 'true' }),
+      onReconnectRequired: () => {
+        if (this.source === source) this.write({ [K.reconnectRequired]: 'true' });
+      },
     }, this.now);
+    return source;
   }
 
   /** Keep the stored model when the account still offers it; otherwise pick the first listed one. */

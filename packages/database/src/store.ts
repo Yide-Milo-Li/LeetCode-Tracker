@@ -75,6 +75,7 @@ export {
 } from './schema.ts';
 import { CURRENT_SCHEMA_VERSION, inspectCatalogSchema } from './schema.ts';
 import { ensureActivityIndexes, initOrMigrateSchema } from './migrations.ts';
+import { ensureChatThreadsSchema } from './chat-threads-store.ts';
 
 // Catalog import exports
 export {
@@ -101,6 +102,7 @@ import {
   type PreparedPracticeInsert,
   updatePracticeRecordTransaction,
   revokePracticeRecordTransaction,
+  revokePracticeRecordRow,
   getPracticeStatistics,
 } from './practice-store.ts';
 
@@ -162,6 +164,7 @@ export class CatalogStore {
     registerNotesFunctions(db);
     const preinspected = openingContext?.db === db ? openingContext.version : undefined;
     initOrMigrateSchema(this.db, this.options.validateVersion, preinspected);
+    ensureChatThreadsSchema(db);
     this.planning = new PlanningStore(db, this);
   }
 
@@ -521,6 +524,27 @@ export class CatalogStore {
     });
   }
 
+  /**
+   * Revoke several active records in one transaction: either all are revoked or none is.
+   *
+   * @throws PracticeConflictError when a record's revision differs from `expectedRevision`.
+   * @throws Error when a record is missing or already revoked.
+   */
+  public async revokePracticeRecords(records: Array<{ id: string; expectedRevision: number }>): Promise<void> {
+    return this.protectedTransaction(() => {
+      for (const { id, expectedRevision } of records) {
+        const existing = this.getPracticeRecord(id);
+        if (!existing || existing.status === 'revoked') {
+          throw new Error(`Practice record '${id}' not found or already revoked.`);
+        }
+        if (expectedRevision !== existing.revision) {
+          throw new PracticeConflictError('RECORD_REVISION_MISMATCH', 'This practice record changed. Reload it before revoking.');
+        }
+        revokePracticeRecordRow(this.db, id, existing.questionId);
+      }
+    });
+  }
+
   /** Retrieve a single practice record by ID. */
   public getPracticeRecord(id: string): PracticeRecord | null {
     return getPracticeRecord(this.db, id);
@@ -843,7 +867,7 @@ export class CatalogStore {
 
   /** Export catalog and all saved business history for another device. */
   public exportMigrationBundle(versionOrOptions: 2 | 3 | 5 | { formatVersion?: 2 | 3 | 5 } = 5): SnapshotBundleV2 | SnapshotBundleV3 | SnapshotBundleV5 {
-    return exportMigrationBundle(this.db, '1.5.1', versionOrOptions);
+    return exportMigrationBundle(this.db, '1.6.0', versionOrOptions);
   }
 
   /** Atomically restore database state from a SnapshotBundle with automatic safety backup. */

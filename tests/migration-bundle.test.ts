@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { seedMigrationProfile as seed } from './fixtures/migration-profile.ts';
 import { CatalogStore } from '../packages/database/src/store.ts';
 import { BackupManager } from '../packages/database/src/backup.ts';
-import { MIGRATION_TABLES, MAX_BUNDLE_BYTES } from '../packages/contracts/src/migration.ts';
+import { DEVICE_LOCAL_TABLES, MIGRATION_TABLES, MAX_BUNDLE_BYTES } from '../packages/contracts/src/migration.ts';
 import { validateMigrationBundle } from '../packages/database/src/migration-bundle.ts';
 import { buildApp } from '../apps/server/src/app.ts';
 
@@ -42,7 +42,7 @@ test('v2 round-trips every saved table into an empty device and back without cre
     await source.store.importSnapshotBundle(copied);
     assert.deepEqual(source.store.exportMigrationBundle().tables,bundle.tables);
     const actual=source.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name <> 'schema_version'").all().map(row=>row.name).sort();
-    assert.deepEqual([...MIGRATION_TABLES].sort(),actual,'New schema tables must be explicitly covered');
+    assert.deepEqual([...MIGRATION_TABLES,...DEVICE_LOCAL_TABLES].sort(),actual,'New schema tables must be explicitly covered');
   } finally {source.close();target.close();}
 });
 

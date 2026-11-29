@@ -574,7 +574,11 @@ fn set_app_icon(
 /// Open an allowlisted URL as OS data, never as shell code.
 #[tauri::command]
 fn open_external(url: String) -> Result<(), String> {
-    let url = security::external_url(&url)?;
+    open_in_system_browser(&security::external_url(&url)?)
+}
+
+/// Hand a URL the caller already validated to the platform handler as data, never as shell code.
+pub(crate) fn open_in_system_browser(url: &reqwest::Url) -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;

@@ -1,6 +1,6 @@
 # Documentation index
 
-[1.5.1 release notes](releases/1.5.1.md) · [1.5.0 release notes](releases/1.5.0.md) · [1.4.1 release notes](releases/1.4.1.md) · [1.4.0 release notes](releases/1.4.0.md) · [Desktop installation and native runtime (Windows & macOS)](desktop.md) · [Current verification and limitations](status.md)
+[1.6.0 release notes](releases/1.6.0.md) · [1.5.1 release notes](releases/1.5.1.md) · [1.5.0 release notes](releases/1.5.0.md) · [1.4.1 release notes](releases/1.4.1.md) · [1.4.0 release notes](releases/1.4.0.md) · [Desktop installation and native runtime (Windows & macOS)](desktop.md) · [Current verification and limitations](status.md)
 
 Users provide their own JSONL problem metadata with appropriate usage rights. The application creates its own SQLite database. Catalog import and progress import are separate implemented workflows; the repository contains no dataset.
 

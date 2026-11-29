@@ -2,13 +2,15 @@
  * Floating AI chat in the web client: event decoding, turn selection and the rendered panel.
  *
  * The local service is a synthetic `fetch` that streams scripted events; no provider is involved.
+ * Stored conversations live in an in-memory stand-in for the profile database.
  */
-import { afterEach, it, mock } from 'node:test';
+import { afterEach, beforeEach, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import type { ChatRequest, ChatStatus, ChatStreamEvent } from '../packages/contracts/src/chat.ts';
 import { chatRequestSchema } from '../packages/contracts/src/chat.ts';
 import type { ChatEntry } from '../apps/web/src/chat/useChat.ts';
+import type { ChatState } from '../apps/web/src/chat/chat-threads.ts';
 import { handoffFixture } from './fixtures/chat-handoff.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/', pretendToBeVisual: true });
@@ -22,7 +24,10 @@ const { render, fireEvent, screen, act, cleanup, waitFor, within } = await impor
 const { api } = await import('../apps/web/src/api.ts');
 const { createChatEventDecoder } = await import('../apps/web/src/chat/chat-stream.ts');
 const { CHAT_CLEAR_UNDO_MS, requestTurns } = await import('../apps/web/src/chat/useChat.ts');
-const { GENERAL_THREAD, MAX_THREADS, THREAD_IDLE_MS, loadChatState, problemThread, pruneThreads, saveChatState } = await import('../apps/web/src/chat/chat-threads.ts');
+const {
+  CHAT_SAVED_KEY, GENERAL_THREAD, MAX_THREADS, THREAD_IDLE_MS, changedThreads, loadChatThreads, loadCurrentThread, mergeChatThreads, problemThread,
+  pruneThreads, readThreads, saveCurrentThread, storedThread,
+} = await import('../apps/web/src/chat/chat-threads.ts');
 const { setChatProblem } = await import('../apps/web/src/chat/chat-context.ts');
 const { getChatDataAccess, setChatDataAccess } = await import('../apps/web/src/chat/chat-settings.ts');
 const { ChatLauncher, LAUNCHER_REST_MS } = await import('../apps/web/src/components/ChatLauncher.tsx');
@@ -34,8 +39,40 @@ afterEach(() => {
   mock.restoreAll();
   globalThis.fetch = originalFetch;
   localStorage.clear();
+  database.clear();
   setChatProblem(null);
 });
+
+/** Stand-in for the profile database: conversations in stored form, by key. Empty at the start of each test. */
+const database = new Map<string, unknown>();
+let readStored: ReturnType<typeof mock.method<typeof api, 'getChatThreads'>>;
+beforeEach(() => {
+  readStored = mock.method(api, 'getChatThreads', async () => ({ threads: [...database.values()] as never }));
+  mock.method(api, 'saveChatThreads', async (input: { upsert?: object[]; remove?: string[] }) => {
+    for (const key of input.remove ?? []) database.delete(key);
+    for (const thread of input.upsert ?? []) database.set((thread as { key: string }).key, JSON.parse(JSON.stringify(thread)));
+    return { ok: true as const };
+  });
+});
+
+/** Put conversations in the database as an earlier session stored them, with the one it showed last. */
+function saveChatState(state: ChatState): void {
+  database.clear();
+  for (const thread of Object.values(state.threads)) database.set(thread.key, JSON.parse(JSON.stringify(storedThread(thread))));
+  saveCurrentThread(state.current);
+}
+
+/** What a start reads back: the stored conversations and the one shown last. */
+const loadChatState = (now = Date.now()): ChatState => ({ threads: pruneThreads(readThreads([...database.values()], now), now), current: loadCurrentThread() });
+
+/** The database and the conversation shown last, as JSON text. */
+const storedJson = () => JSON.stringify({ threads: [...database.values()], current: loadCurrentThread() });
+
+/** Fill the database with rows as given, including ones no build would have written. */
+function seedStored(json: string): void {
+  database.clear();
+  (JSON.parse(json) as { threads: unknown[] }).threads.forEach((raw, index) => database.set((raw as { key?: string } | null)?.key ?? `row:${index}`, raw));
+}
 
 const encode = (events: ChatStreamEvent[]) => new TextEncoder().encode(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''));
 
@@ -216,7 +253,7 @@ it('streams an answer, lists what the AI looked up and keeps the conversation', 
   assert.equal(requests[1].messages[1].content, 'Start with **Two Sum**, 先做简单题。');
 
   // Closing keeps the conversation; a reload restores it from this device.
-  const stored = () => JSON.parse(localStorage.getItem('leetcode_tracker_chat_threads_v1') ?? '{"threads":[]}') as { threads: Array<{ key: string; entries: unknown[] }> };
+  const stored = () => JSON.parse(storedJson() ?? '{"threads":[]}') as { threads: Array<{ key: string; entries: unknown[] }> };
   await waitFor(() => assert.deepEqual(stored().threads.map(thread => [thread.key, thread.entries.length]), [['general', 4]]));
   await act(async () => { fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' }); });
   assert.equal(screen.queryByRole('complementary'), null);
@@ -756,10 +793,13 @@ it('continues a problem chat in the workspace and drafts from this visit alone w
   const note = () => ({ questionId: '42', questionFrontendId: '42', updatedAt: 1, content: saved });
   mock.method(api, 'getSettings', async () => ({ notesFormatOnSave: false }));
   mock.method(api, 'getNote', async (id: string) => ({ note: id === '42' ? note() : null, contentHash: 'base' }));
+  /** Set to hold the next save until it settles. */
+  let saveGate: Promise<void> | null = null;
   const save = mock.method(api, 'upsertNote', async (id: string, text: string, hash: string) => {
     if (id === '15') return { note: { ...note(), questionFrontendId: id, content: text }, contentHash: 'other' };
     assert.equal(id, '42');
     assert.equal(hash, 'base');
+    if (saveGate) await saveGate;
     saved = text;
     return { note: note(), contentHash: 'saved' };
   });
@@ -903,10 +943,16 @@ it('continues a problem chat in the workspace and drafts from this visit alone w
     await waitFor(() => assert.match(requests.at(-1)!.messages[0].content, /One more rain question/));
     assert.doesNotMatch(requests.at(-1)!.messages[0].content, /A question for 3Sum|Old visit only/);
     await clickTab('Note');
+    // Leaving while the note is still saving waits for the save, then leaves without a second click.
+    let finishSave!: () => void;
+    saveGate = new Promise<void>(resolve => { finishSave = resolve; });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save note' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Back to LCT' })); });
+    assert.equal(screen.queryByRole('alert'), null);
+    assert.equal(calls.includes('practice_close'), false);
+    await act(async () => { finishSave(); });
     await waitFor(() => assert.equal(saved, 'Unfinished rain note'));
     assert.equal(calls.filter(name => name === 'practice_open').length, 1);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Back to LCT' })); });
     await waitFor(() => assert.ok(calls.includes('practice_close')));
   } finally {
     cleanup();
@@ -1193,7 +1239,9 @@ it('keeps one conversation per problem and a general one, switched from History'
 
   // Back in the problem's conversation the hint ladder is where it was left.
   await openHistory('zh');
-  await act(async () => { fireEvent.click(document.querySelector<HTMLElement>('.chat-thread-row:last-child .notes-dropdown-item')!); });
+  // History says where conversations live, so nobody expects them in a migration file or on another device.
+  assert.ok(screen.getByText('对话保存在本设备的数据库中，随本地备份保留；迁移文件和设备同步不包含对话。'));
+  await act(async () => { fireEvent.click(document.querySelector<HTMLElement>('.chat-thread-row:last-of-type .notes-dropdown-item')!); });
   assert.equal(screen.getByRole('heading', { name: '#42 Trapping Rain Water' }).tagName, 'H2');
   assert.equal(screen.getByRole('button', { name: '下一个提示（2/3）' }).tagName, 'BUTTON');
   assert.equal(screen.queryByText('动态规划怎么入门？'), null);
@@ -1202,9 +1250,9 @@ it('keeps one conversation per problem and a general one, switched from History'
   await openHistory('zh');
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '删除对话：通用对话' })); });
   await waitFor(() => assert.deepEqual(
-    (JSON.parse(localStorage.getItem('leetcode_tracker_chat_threads_v1')!) as { threads: Array<{ key: string }>; current: { key: string } }).threads.map(thread => thread.key),
+    (JSON.parse(storedJson()!) as { threads: Array<{ key: string }>; current: { key: string } }).threads.map(thread => thread.key),
     ['problem:42']));
-  assert.equal(JSON.parse(localStorage.getItem('leetcode_tracker_chat_threads_v1')!).current.key, 'problem:42');
+  assert.equal(JSON.parse(storedJson()!).current.key, 'problem:42');
   const history = within(screen.getByRole('group', { name: '对话历史' }));
   assert.equal(document.activeElement, history.getByRole('button', { name: /^#42 Trapping Rain Water/ }));
   await act(async () => { fireEvent.click(history.getByRole('button', { name: '撤销删除' })); });
@@ -1245,13 +1293,13 @@ it('lets an answer finish in its own conversation while another one is shown', a
   await waitFor(() => screen.getByRole('button', { name: 'Send' }));
 
   // The first answer arrives where it was asked, and only then are the conversations stored.
-  assert.deepEqual(JSON.parse(localStorage.getItem('leetcode_tracker_chat_threads_v1')!).threads, []);
+  assert.deepEqual(JSON.parse(storedJson()!).threads, []);
   await act(async () => { release(); });
   await act(async () => { setChatProblem({ ...rain }); });
   await openHistory();
-  await act(async () => { fireEvent.click(document.querySelector<HTMLElement>('.chat-thread-row:last-child .notes-dropdown-item')!); });
+  await act(async () => { fireEvent.click(document.querySelector<HTMLElement>('.chat-thread-row:last-of-type .notes-dropdown-item')!); });
   await waitFor(() => screen.getByText('Slow answer'));
-  await waitFor(() => assert.equal(JSON.parse(localStorage.getItem('leetcode_tracker_chat_threads_v1')!).threads.length, 2));
+  await waitFor(() => assert.equal(JSON.parse(storedJson()!).threads.length, 2));
 });
 
 it('shows the last question in History and persists a deletion and its undo during another answer', async () => {
@@ -1288,27 +1336,42 @@ it('shows the last question in History and persists a deletion and its undo duri
   await waitFor(() => assert.equal(loadChatState().threads.general?.entries.at(-1)?.content, 'Working on it'));
 });
 
-it('stores conversations per device, adopts the old single one and lets old ones go', () => {
+it('stores conversations in the database, moves the ones the browser kept and lets old ones go', async () => {
   const entry = (content: string) => ({ id: content, role: 'user' as const, content, state: 'done' as const });
   const now = Date.UTC(2026, 10, 26);
   const thread = (frontendId: string, usedAt: number) => ({ ...problemThread({ frontendId, title: `Problem ${frontendId}` }), entries: [entry(`q${frontendId}`)], usedAt });
+  const LEGACY = 'leetcode_tracker_chat_threads_v1';
 
-  // The conversation from before the split becomes the general one, and is rewritten on save.
+  // The single conversation from before the split becomes the general one and moves to the database.
   localStorage.setItem('leetcode_tracker_chat_v1', JSON.stringify([entry('old question'), { id: 'a', role: 'assistant', content: 'half', state: 'streaming' }]));
-  const adopted = loadChatState(now);
-  assert.deepEqual(Object.keys(adopted.threads), ['general']);
+  const adopted = await loadChatThreads(now);
+  assert.deepEqual(Object.keys(adopted), ['general']);
   // An answer that was streaming when the app closed can only be partial.
-  assert.deepEqual(adopted.threads.general.entries.map(item => item.state), ['done', 'stopped']);
-  assert.deepEqual(adopted.current, GENERAL_THREAD);
-  saveChatState(adopted);
+  assert.deepEqual(adopted.general.entries.map(item => item.state), ['done', 'stopped']);
   assert.equal(localStorage.getItem('leetcode_tracker_chat_v1'), null);
+  assert.deepEqual(Object.keys(loadChatState(now).threads), ['general']);
 
-  // A round trip keeps the conversations and the one that was open.
-  saveChatState({ threads: { 'problem:42': thread('42', now - 1000), general: { ...GENERAL_THREAD, entries: [entry('hi')], usedAt: now } }, current: problemThread({ frontendId: '42' }) });
-  const loaded = loadChatState(now);
-  assert.deepEqual(Object.keys(loaded.threads).sort(), ['general', 'problem:42']);
-  assert.deepEqual(loaded.threads['problem:42'].problem, { frontendId: '42', title: 'Problem 42' });
-  assert.equal(loaded.current.key, 'problem:42');
+  // Conversations the browser kept per problem move too. One the database already has wins.
+  localStorage.setItem(LEGACY, JSON.stringify({
+    threads: [thread('42', now - 1000), { ...GENERAL_THREAD, entries: [entry('stale copy')], usedAt: now }],
+    current: problemThread({ frontendId: '42' }),
+  }));
+  assert.equal(loadCurrentThread().key, 'problem:42');
+  const moved = await loadChatThreads(now);
+  assert.deepEqual(Object.keys(moved).sort(), ['general', 'problem:42']);
+  assert.equal(moved.general.entries[0].content, 'old question');
+  assert.deepEqual(moved['problem:42'].problem, { frontendId: '42', title: 'Problem 42' });
+  assert.equal(localStorage.getItem(LEGACY), null);
+  assert.deepEqual(Object.keys(loadChatState(now).threads).sort(), ['general', 'problem:42']);
+
+  // When the service cannot be reached, the browser's copy is shown and kept for the next start.
+  database.clear();
+  localStorage.setItem(LEGACY, JSON.stringify({ threads: [thread('7', now)] }));
+  readStored.mock.mockImplementationOnce(async () => { throw new Error('offline'); });
+  assert.deepEqual(Object.keys(await loadChatThreads(now)), ['problem:7']);
+  assert.ok(localStorage.getItem(LEGACY));
+  assert.equal(database.size, 0);
+  localStorage.clear();
 
   // Idle conversations go after thirty days, and the least recently used beyond the cap.
   const many = Object.fromEntries(Array.from({ length: MAX_THREADS + 5 }, (_, index) => thread(String(index), now - index * 1000)).map(item => [item.key, item]));
@@ -1320,18 +1383,33 @@ it('stores conversations per device, adopts the old single one and lets old ones
   assert.equal('problem:0' in kept && !(`problem:${MAX_THREADS}` in kept), true);
   // A conversation that is still answering is never the one dropped.
   assert.equal('problem:stale' in pruneThreads(many, now, new Set(['problem:stale'])), true);
+  // A start deletes the rows it let go.
+  saveChatState({ threads: { 'problem:1': thread('1', now), 'problem:stale': many['problem:stale'] }, current: GENERAL_THREAD });
+  assert.deepEqual(Object.keys(await loadChatThreads(now)), ['problem:1']);
+  assert.deepEqual([...database.keys()], ['problem:1']);
+
+  // Only what changed is written: an untouched conversation is neither stored again nor deleted.
+  const base = { 'problem:1': thread('1', now), 'problem:2': thread('2', now) };
+  assert.deepEqual(changedThreads(base, base), { upsert: [], remove: [] });
+  const asked = { ...base['problem:1'], entries: [...base['problem:1'].entries, entry('again')] };
+  assert.deepEqual(changedThreads(base, { 'problem:1': asked }), { upsert: [asked], remove: ['problem:2'] });
+  // A very long conversation is stored without its oldest turns.
+  const long = { ...GENERAL_THREAD, usedAt: now, entries: Array.from({ length: 40 }, (_, index) => entry(String(index).padStart(2, '0') + 'x'.repeat(100_000))) };
+  const stored = storedThread(long).entries;
+  assert.ok(stored.length < 40 && stored.length >= 2);
+  assert.equal(stored.at(-1)?.id, long.entries.at(-1)?.id);
 
   // Anything that is not a conversation is skipped rather than trusted.
-  localStorage.setItem('leetcode_tracker_chat_threads_v1', JSON.stringify({
+  seedStored(JSON.stringify({
     threads: [{ key: 'problem:7', problem: { frontendId: '8' }, entries: [entry('x')] }, { key: 'general', entries: [{ role: 'system', content: 'x' }, entry('kept')], usedAt: now }, null],
-    current: { key: 'elsewhere' },
   }));
+  localStorage.setItem('leetcode_tracker_chat_current_v1', JSON.stringify({ key: 'elsewhere' }));
   const cleaned = loadChatState(now);
   assert.deepEqual(Object.keys(cleaned.threads), ['general']);
   assert.deepEqual(cleaned.threads.general.entries.map(item => item.content), ['kept']);
   assert.deepEqual(cleaned.current, GENERAL_THREAD);
-  localStorage.setItem('leetcode_tracker_chat_threads_v1', '{broken');
-  assert.deepEqual(loadChatState(now), { threads: {}, current: GENERAL_THREAD });
+  localStorage.setItem('leetcode_tracker_chat_current_v1', '{broken');
+  assert.deepEqual(loadCurrentThread(), GENERAL_THREAD);
 });
 
 const { ApiError } = await import('../apps/web/src/platform/index.ts');
@@ -1501,7 +1579,7 @@ it('shows a proposed change as a card and writes only when it is confirmed', asy
   ].join('\n'));
 
   // A confirmation cut off by closing the app is offered again; a malformed proposal is dropped.
-  localStorage.setItem('leetcode_tracker_chat_threads_v1', JSON.stringify({ current: { key: 'general' }, threads: [{ key: 'general', usedAt: Date.now(), entries: [
+  seedStored(JSON.stringify({ current: { key: 'general' }, threads: [{ key: 'general', usedAt: Date.now(), entries: [
     { id: 'q', role: 'user', content: 'Log it', state: 'done' },
     { id: 'a', role: 'assistant', content: 'Confirm it.', state: 'done', changes: [{ ...practiceCard, state: 'applying' }, { id: 'broken', state: 'pending' }] },
   ] }] }));
@@ -1742,14 +1820,39 @@ it('lets a proposal be adjusted before confirming and an applied change be taken
     '[Proposed change tracker_patch_note: the user edited its values, then confirmed it and it was applied]',
   ].join('\n'));
 
-  // What an undo needs stays in memory; a change caught mid-undo is stored as applied.
+  // An undo that was used or refused is not stored again.
   await waitFor(() => screen.getByText('ok'));
-  await waitFor(() => assert.ok(localStorage.getItem('leetcode_tracker_chat_threads_v1')?.includes('undone')));
-  assert.doesNotMatch(localStorage.getItem('leetcode_tracker_chat_threads_v1')!, /"undo":|hash-2/);
-  localStorage.setItem('leetcode_tracker_chat_threads_v1', JSON.stringify({ current: { key: 'general' }, threads: [{ key: 'general', usedAt: Date.now(), entries: [
-    { id: 'a', role: 'assistant', content: 'Confirm it.', state: 'done', changes: [{ ...practiceCard, state: 'undoing', undo: practiceUndo }] },
+  await waitFor(() => assert.ok(storedJson()?.includes('undone')));
+  assert.doesNotMatch(storedJson()!, /"undo":|hash-2/);
+  // A stored undo survives a restart for an applied change, including one caught mid-undo.
+  // Other states and malformed details do not get one.
+  const storeChanges = (changes: unknown[]) => seedStored(JSON.stringify({ current: { key: 'general' }, threads: [{ key: 'general', usedAt: Date.now(), entries: [
+    { id: 'a', role: 'assistant', content: 'Confirm it.', state: 'done', changes },
   ] }] }));
-  assert.deepEqual(loadChatState().threads.general.entries[0].changes, [{ ...practiceCard, state: 'applied' }]);
+  storeChanges([
+    { ...practiceCard, state: 'undoing', undo: practiceUndo },
+    { ...practiceCard, id: 'p2', state: 'applied', undo: practiceUndo },
+    { ...practiceCard, id: 'p3', state: 'pending', undo: practiceUndo },
+    { ...practiceCard, id: 'p4', state: 'applied', undo: { kind: 'unknown' } },
+  ]);
+  assert.deepEqual(loadChatState().threads.general.entries[0].changes, [
+    { ...practiceCard, state: 'applied', undo: practiceUndo },
+    { ...practiceCard, id: 'p2', state: 'applied', undo: practiceUndo },
+    { ...practiceCard, id: 'p3', state: 'pending' },
+    { ...practiceCard, id: 'p4', state: 'applied' },
+  ]);
+  // Saving keeps a small undo and leaves out one that holds a long earlier note.
+  const longNote = { kind: 'note' as const, frontendId: '42', content: 'x'.repeat(30_000), expectedContentHash: 'hash-3' };
+  const loaded = loadChatState();
+  const entry = loaded.threads.general.entries[0];
+  saveChatState({ ...loaded, threads: { general: { ...loaded.threads.general, entries: [{ ...entry, changes: [
+    { ...practiceCard, state: 'applied', undo: practiceUndo },
+    { ...practiceCard, id: 'n1', state: 'applied', undo: longNote },
+  ] }] } } });
+  assert.deepEqual(loadChatState().threads.general.entries[0].changes, [
+    { ...practiceCard, state: 'applied', undo: practiceUndo },
+    { ...practiceCard, id: 'n1', state: 'applied' },
+  ]);
 });
 
 it('opens a problem conversation from a row and follows the problem a timer starts on', async () => {
@@ -1794,8 +1897,6 @@ it('opens a problem conversation from a row and follows the problem a timer star
 });
 
 const { applyDraft, draftOf } = await import('../apps/web/src/chat/chat-changes.ts');
-const { mergeChatThreads, readStoredThreads } = await import('../apps/web/src/chat/chat-threads.ts');
-const STORAGE = 'leetcode_tracker_chat_threads_v1';
 
 it('names the provider in use after Settings change, and sends each question to the one it names', async () => {
   const status = mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'gpt-6-luna' }));
@@ -1909,18 +2010,20 @@ it('keeps conversations another tab stored, both when storing and while open', a
   const now = Date.now();
   const entry = (content: string) => ({ id: content, role: 'user' as const, content, state: 'done' as const });
   const thread = (frontendId: string, content: string) => ({ ...problemThread({ frontendId }), entries: [entry(content)], usedAt: now });
+  /** Store what a tab changed since it last stored or adopted `base`. */
+  const store = (base: ChatState['threads'], threads: ChatState['threads']) => api.saveChatThreads(changedThreads(base, threads));
 
   // Two tabs start from the same stored state and each asks about another problem.
   saveChatState({ threads: { general: { ...GENERAL_THREAD, entries: [entry('shared')], usedAt: now - 10 } }, current: GENERAL_THREAD });
-  const tabA = loadChatState(now);
-  const tabB = loadChatState(now);
-  const a: typeof tabA = { ...tabA, threads: { ...tabA.threads, 'problem:1': thread('1', 'about one') } };
-  saveChatState(a, tabA.threads);
-  saveChatState({ ...tabB, threads: { ...tabB.threads, 'problem:42': thread('42', 'about forty-two') } }, tabB.threads);
+  const tabA = loadChatState(now).threads;
+  const tabB = loadChatState(now).threads;
+  const a: ChatState['threads'] = { ...tabA, 'problem:1': thread('1', 'about one') };
+  await store(tabA, a);
+  await store(tabB, { ...tabB, 'problem:42': thread('42', 'about forty-two') });
   assert.deepEqual(Object.keys(loadChatState(now).threads).sort(), ['general', 'problem:1', 'problem:42']);
   // A conversation one tab deleted stays deleted, and the other tab's stays.
-  const { general: _general, ...withoutGeneral } = a.threads;
-  saveChatState({ ...a, threads: withoutGeneral }, a.threads);
+  const { general: _general, ...withoutGeneral } = a;
+  await store(a, withoutGeneral);
   assert.deepEqual(Object.keys(loadChatState(now).threads).sort(), ['problem:1', 'problem:42']);
 
   // An unchanged copy of this tab's own conversation is not adopted, so an undo held only in memory survives.
@@ -1930,18 +2033,38 @@ it('keeps conversations another tab stored, both when storing and while open', a
   ] };
   const mine = { 'problem:1': applied };
   saveChatState({ threads: mine, current: GENERAL_THREAD });
-  assert.equal(mergeChatThreads(mine, mine, readStoredThreads()!), mine);
+  assert.equal(mergeChatThreads(mine, mine, loadChatState().threads), mine);
 
   // An open panel picks up what another tab stores, and its own next write keeps it.
   localStorage.clear();
+  database.clear();
   mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'gpt-6-luna' }));
   serveChat(answer('ok'));
   await openPanel();
-  localStorage.setItem(STORAGE, JSON.stringify({ current: GENERAL_THREAD, threads: [thread('42', 'from the other tab')] }));
-  await act(async () => { window.dispatchEvent(new dom.window.StorageEvent('storage', { key: STORAGE })); });
+  database.set('problem:42', storedThread(thread('42', 'from the other tab')));
+  await act(async () => { window.dispatchEvent(new dom.window.StorageEvent('storage', { key: CHAT_SAVED_KEY })); });
   await ask('Mine');
   await waitFor(() => screen.getByText('ok'));
   await waitFor(() => assert.deepEqual(Object.keys(loadChatState().threads).sort(), ['general', 'problem:42']));
   await openHistory();
   assert.ok(screen.getByRole('button', { name: /^#42/ }));
+});
+
+it('waits for the stored conversations before asking, so a question continues its history', async () => {
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'gpt-6-luna' }));
+  saveChatState({ current: GENERAL_THREAD, threads: { general: { ...GENERAL_THREAD, usedAt: Date.now(), entries: [
+    { id: 'q', role: 'user', content: 'Earlier', state: 'done' },
+    { id: 'a', role: 'assistant', content: 'Before', state: 'done' },
+  ] } } });
+  let release!: () => void;
+  readStored.mock.mockImplementation(() => new Promise(resolve => { release = () => resolve({ threads: [...database.values()] as never }); }));
+  const requests = serveChat(answer('ok'));
+  await openPanel();
+  await ask('Next');
+  assert.equal(requests.length, 0);
+  await act(async () => { release(); });
+  await waitFor(() => assert.equal(requests.length, 1));
+  assert.deepEqual(requests[0].messages.map(message => message.content), ['Earlier', 'Before', 'Next']);
+  // The stored turns are kept, not replaced by a conversation that starts at the new question.
+  await waitFor(() => assert.equal(loadChatState().threads.general.entries.length, 4));
 });

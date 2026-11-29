@@ -49,6 +49,8 @@ function fakeOpenAI() {
     refreshCounter: 0,
     /** Set to fail the next refresh with this OAuth error / HTTP status. */
     refreshError: null as { status: number; error?: string } | null,
+    /** Set to hold refresh responses until the promise settles. */
+    refreshGate: null as Promise<void> | null,
     exchangeFails: false,
     revokeStatus: 200,
     models: [
@@ -96,6 +98,7 @@ function fakeOpenAI() {
       });
     }
     if (url === ENDPOINTS.token && body?.get('grant_type') === 'refresh_token') {
+      if (state.refreshGate) await state.refreshGate;
       if (state.refreshError) {
         const { status, error } = state.refreshError;
         return json(error ? { error } : {}, status);
@@ -394,6 +397,63 @@ test('a rejected stored session marks the connection for re-authorization', asyn
     // The credentials are kept for diagnosis; only a new sign-in clears the flag.
     assert.equal(readOpenAIOAuthSettings(t.db).clientId, 'oaiapp_synthetic_1');
   } finally { await app.close(); }
+});
+
+test('a refresh that finishes after sign-out or a new sign-in leaves the newer state alone', async () => {
+  const t = await startApp();
+  try {
+    await t.signIn();
+    await t.app.close();
+  } catch (error) { await t.close(); throw error; }
+
+  // A restart drops the cached access token, so the next ChatGPT request must refresh first.
+  const restart = async () => {
+    const openai = fakeOpenAI();
+    let release!: () => void;
+    openai.state.refreshGate = new Promise<void>(resolve => { release = resolve; });
+    const app = await buildApp({ store: t.store, disableStatic: true, openAIOAuth: { endpoints: ENDPOINTS, fetch: openai.fetchImpl } });
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
+    const pending = app.inject({ method: 'GET', url: '/api/v1/settings/openai/oauth/models' });
+    while (!tokenCalls(openai, 'refresh_token').length) await new Promise(resolve => setImmediate(resolve));
+    return { openai, app, base, pending, release };
+  };
+
+  // Signing out while the refresh is in flight: the rotated token must not sign the user back in.
+  const out = await restart();
+  try {
+    const disconnect = await out.app.inject({ method: 'POST', url: '/api/v1/settings/openai/oauth/disconnect' });
+    assert.equal(JSON.parse(disconnect.payload).connected, false);
+    out.release();
+    await out.pending;
+    assert.equal(readOpenAIOAuthSettings(t.db).refreshToken, null);
+    const status = JSON.parse((await out.app.inject({ method: 'GET', url: '/api/v1/settings/openai/oauth/status' })).payload);
+    assert.equal(status.connected, false);
+  } finally { await out.app.close(); }
+
+  // A stale refresh rejected after the user signed in again must not flag the new session.
+  writeOpenAIOAuthSettings(t.db, { [OPENAI_OAUTH_SETTING_KEYS.refreshToken]: 'refresh-stale' });
+  const stale = await restart();
+  try {
+    stale.openai.state.refreshError = { status: 400, error: 'invalid_grant' };
+    const connect = await fetch(`${stale.base}/api/v1/settings/openai/oauth/connect`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    });
+    const connected = await connect.json() as { authUrl?: string };
+    assert.equal(connect.status, 200, JSON.stringify(connected));
+    const authUrl = new URL(connected.authUrl!);
+    stale.openai.state.pendingNonce = authUrl.searchParams.get('nonce')!;
+    const page = await fetch(`${stale.base}/auth/callback?${new URLSearchParams({ code: 'code-2', state: authUrl.searchParams.get('state')! })}`);
+    assert.equal(page.status, 200);
+    const signedIn = readOpenAIOAuthSettings(t.db).refreshToken;
+    assert.ok(signedIn && signedIn !== 'refresh-stale');
+
+    stale.release();
+    await stale.pending;
+    const stored = readOpenAIOAuthSettings(t.db);
+    assert.equal(stored.refreshToken, signedIn);
+    assert.equal(stored.reconnectRequired, null);
+  } finally { await stale.app.close(); }
 });
 
 /** Build an SSE body from events, split at arbitrary byte offsets to exercise reassembly. */
