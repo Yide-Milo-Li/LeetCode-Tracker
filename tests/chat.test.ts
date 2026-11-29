@@ -16,7 +16,8 @@ import { DeepSeekProvider } from '../apps/server/src/llm/providers/deepseek.ts';
 import { ProviderOutputError } from '../apps/server/src/llm/providers/base.ts';
 import { sseData } from '../apps/server/src/llm/providers/sse.ts';
 import { LLMError, type ChatMessage, type ChatToolSpec, type ChatToolStep, type ILLMAssistant, type OpenAITokenSource } from '../apps/server/src/llm/types.ts';
-import { CHAT_ACTION_NAMES, CHAT_TOOL_NAMES } from '../apps/server/src/chat/chat-service.ts';
+import { CHAT_ACTION_NAMES, CHAT_TOOL_NAMES, MAX_LOOKUPS_PER_ROUND, TOOL_RESULT_BUDGET_CHARS } from '../apps/server/src/chat/chat-service.ts';
+import { DeviceSyncService } from '../apps/server/src/sync/sync-service.ts';
 import { contentHash } from '../apps/mcp/src/views.ts';
 import { WRITE_TOOL_NAMES } from '../apps/mcp/src/registrar.ts';
 import type { ChatStreamEvent } from '../packages/contracts/src/chat.ts';
@@ -632,9 +633,11 @@ test('a long lookup result is cut, endless lookups are stopped and a tool refusa
   const looped = events((await post(endless.app, { messages: [{ role: 'user', content: 'loop' }] })).payload);
   assert.deepEqual(looped.at(-1), { type: 'error', error: 'CHAT_UNAVAILABLE', message: 'The AI provider kept requesting data instead of answering. Try again.' });
   assert.equal(endless.calls.length, 8);
-  assert.equal(looped.filter(event => event.type === 'tool').length, 6);
+  // Four cut notes use up the answer's lookup budget; later rounds are refused without a lookup.
+  assert.equal(looped.filter(event => event.type === 'tool').length, 4);
   const lastSteps = endless.calls[7].steps as Array<{ role: string; content?: string }>;
   assert.match(lastSteps.at(-1)!.content!, /^LOOKUP_LIMIT: /);
+  assert.match(lastSteps[9].content!, /^LOOKUP_LIMIT: This answer has used its lookup budget\./);
   // The 14,000-character note came back cut, with a way to get the rest.
   const first = lastSteps[1].content!;
   assert.ok(first.length < 12_200, String(first.length));
@@ -670,6 +673,63 @@ test('a long lookup result is cut, endless lookups are stopped and a tool refusa
   assert.equal(quota.calls.length, 1);
   await picky.app.close();
   await quota.app.close();
+});
+
+test('one turn runs a bounded number of lookups within the answer budget', async () => {
+  const { app, calls } = await chatApp(async params => {
+    if (!params.steps?.length) {
+      return toolTurn(Array.from({ length: MAX_LOOKUPS_PER_ROUND + 2 }, (_, index) => ({
+        id: `c${index}`, name: 'tracker_get_notes', arguments: '{"frontendIds":["42"],"maxChars":20000}',
+      })));
+    }
+    params.onDelta('Done.');
+    return { model: 'm', provider: 'openai', usage };
+  });
+  await seedProfile(app);
+  const answer = events((await post(app, { messages: [{ role: 'user', content: 'Read note 42 many times.' }] })).payload);
+  assert.equal(answer.at(-1)?.type, 'done');
+
+  const results = (calls[1].steps ?? []).filter(step => step.role === 'tool').map(step => step.content);
+  // Every call gets a result, because providers reject a turn with an unanswered call.
+  assert.equal(results.length, MAX_LOOKUPS_PER_ROUND + 2);
+  const looked = results.filter(content => !content.startsWith('LOOKUP_LIMIT'));
+  assert.equal(answer.filter(event => event.type === 'tool').length, looked.length);
+  assert.ok(looked.length > 0 && looked.length < MAX_LOOKUPS_PER_ROUND, String(looked.length));
+  // What the next request carries stays within the budget, apart from the short cut notices.
+  const carried = looked.reduce((sum, content) => sum + content.length, 0);
+  assert.ok(carried <= TOOL_RESULT_BUDGET_CHARS + 200 * looked.length, String(carried));
+  for (const content of results.slice(looked.length, MAX_LOOKUPS_PER_ROUND)) {
+    assert.match(content, /^LOOKUP_LIMIT: This answer has used its lookup budget\./);
+  }
+  for (const content of results.slice(MAX_LOOKUPS_PER_ROUND)) {
+    assert.match(content, new RegExp(`^LOOKUP_LIMIT: Only the first ${MAX_LOOKUPS_PER_ROUND} lookups of a turn run\\.`));
+  }
+  await app.close();
+});
+
+test('a change saved with full access is reported to automatic sync', async t => {
+  const observed = t.mock.method(DeviceSyncService.prototype, 'observeLocalWrite');
+  const { app, calls } = await chatApp(async params => {
+    if (calls.length === 1) {
+      return toolTurn([{ id: 'practice', name: 'tracker_create_practices', arguments: '{"records":[{"questionFrontendId":"1","completed":true}]}' }]);
+    }
+    params.onDelta('Done.');
+    return { model: 'm', provider: 'openai', usage };
+  });
+  await seedProfile(app);
+  const messages = [{ role: 'user', content: 'Record my solved attempt for #1.' }];
+
+  // A proposal writes nothing, so there is nothing to sync.
+  observed.mock.resetCalls();
+  const proposed = events((await post(app, { messages })).payload);
+  assert.ok(proposed.some(event => event.type === 'action'));
+  assert.equal(observed.mock.callCount(), 0);
+
+  calls.length = 0;
+  const applied = events((await post(app, { messages, writePermission: 'full' })).payload);
+  assert.ok(applied.some(event => event.type === 'action-applied'));
+  assert.equal(observed.mock.callCount(), 1);
+  await app.close();
 });
 
 test('a change the model proposes is shown for confirmation and written only when applied', async () => {

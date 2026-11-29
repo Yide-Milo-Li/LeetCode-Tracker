@@ -35,6 +35,29 @@ fn sign_in(url: &Url) -> bool {
         }
 }
 
+/// Frames LeetCode and its sign-in pages embed: blank frames, human-verification challenges
+/// and editorial videos.
+///
+/// WKWebView reports subframe loads to the same navigation filter as the page, so on macOS a
+/// filter limited to LeetCode would cancel these and leave sign-in or verification stuck.
+/// WebView2 filters only the page. Allowing them as a page is harmless: the practice views have
+/// no IPC access, and every further navigation is filtered again.
+fn embedded_frame(url: &Url) -> bool {
+    if url.scheme() == "about" {
+        return matches!(url.path(), "blank" | "srcdoc");
+    }
+    standard_https(url)
+        && match url.host_str() {
+            Some("challenges.cloudflare.com") => true,
+            Some("www.google.com" | "www.recaptcha.net") => url.path().starts_with("/recaptcha/"),
+            Some("www.youtube.com" | "www.youtube-nocookie.com") => {
+                url.path().starts_with("/embed/")
+            }
+            Some("player.vimeo.com") => url.path().starts_with("/video/"),
+            _ => false,
+        }
+}
+
 fn problem_slug(url: &Url) -> Option<&str> {
     let slug = url.path().strip_prefix("/problems/")?.split('/').next()?;
     (!slug.is_empty() && slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
@@ -100,7 +123,9 @@ pub async fn practice_open(app: AppHandle, url: String, viewport: Viewport) -> R
                 WebviewWindowBuilder::new(&popup_app, SIGN_IN, WebviewUrl::External(target))
                     .window_features(features)
                     .title("LeetCode")
-                    .on_navigation(|next| leetcode(next) || sign_in(next))
+                    .on_navigation(|next| {
+                        leetcode(next) || sign_in(next) || embedded_frame(next)
+                    })
                     .on_new_window(|_, _| NewWindowResponse::Deny)
                     .build();
             match popup {
@@ -123,7 +148,7 @@ pub async fn practice_open(app: AppHandle, url: String, viewport: Viewport) -> R
                 }
                 return false;
             }
-            leetcode(next) || sign_in(next)
+            leetcode(next) || sign_in(next) || embedded_frame(next)
         })
         // Only the explicit shortcut crosses views. Page contents, editor input and cookies stay on the site.
         .initialization_script(include_str!("practice-shortcut.js"));
@@ -273,6 +298,34 @@ mod tests {
             "http://leetcode.com/problems/test/",
         ] {
             assert!(problem_url(value).is_err());
+        }
+    }
+
+    #[test]
+    fn embedded_frames_allow_only_known_challenges_and_players() {
+        for value in [
+            "about:blank",
+            "about:srcdoc",
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/",
+            "https://www.google.com/recaptcha/api2/anchor?k=synthetic",
+            "https://www.recaptcha.net/recaptcha/api2/bframe",
+            "https://www.youtube.com/embed/synthetic",
+            "https://www.youtube-nocookie.com/embed/synthetic",
+            "https://player.vimeo.com/video/123",
+        ] {
+            assert!(embedded_frame(&Url::parse(value).unwrap()), "{value}");
+        }
+        for value in [
+            "about:config",
+            "https://www.google.com/search?q=recaptcha",
+            "https://www.youtube.com/watch?v=synthetic",
+            "https://vimeo.com/123",
+            "https://challenges.cloudflare.com.evil.test/",
+            "http://challenges.cloudflare.com/",
+            "https://user@www.google.com/recaptcha/api2/anchor",
+            "https://en.wikipedia.org/wiki/Graph",
+        ] {
+            assert!(!embedded_frame(&Url::parse(value).unwrap()), "{value}");
         }
     }
 }

@@ -167,7 +167,8 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     if (reply.statusCode < 200 || reply.statusCode >= 300 ||
         !['POST', 'PATCH', 'PUT', 'DELETE'].includes(request.method) ||
         request.url.startsWith('/api/v1/sync/') || request.url.startsWith('/api/v1/settings/openai/oauth/') ||
-        // Answering a chat question reads the profile and never changes it.
+        // A chat answer usually only reads. Changes it saves with full access report themselves
+        // through the chat service's `onLocalWrite`.
         request.routeOptions.url === '/api/v1/chat/stream' ||
         request.routeOptions.url === '/api/v1/goal-lists/memberships/lookup') return;
     deviceSync.observeLocalWrite();
@@ -176,7 +177,10 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     application,
     deviceSync,
     openAIOAuth,
-    chat: new ChatService({ application, assistant: gemini, writeLock, desktop: Boolean(agentApplication) }),
+    chat: new ChatService({
+      application, assistant: gemini, writeLock, desktop: Boolean(agentApplication),
+      onLocalWrite: () => deviceSync.observeLocalWrite(),
+    }),
     afterBundleRestore: () => { agentApplication?.resetTransientState(); openAIOAuth.reset(); },
   });
   if (options.desktopAgent && agentApplication) {

@@ -37,6 +37,16 @@ const NOTE_CONTEXT_CHARS = 8000;
 const TOOL_RESULT_CHARS = 12_000;
 /** Model turns that may end in tool calls before the model is told to answer with what it has. */
 const MAX_TOOL_ROUNDS = 6;
+/**
+ * Read-tool calls run from one model turn; the rest are answered with a limit notice. Change
+ * tools have their own per-answer limit.
+ */
+export const MAX_LOOKUPS_PER_ROUND = 8;
+/**
+ * Read-tool output one answer may collect. Every round resends all earlier results, so this
+ * bounds what each provider request carries, and so the cost of one answer.
+ */
+export const TOOL_RESULT_BUDGET_CHARS = 48_000;
 
 /**
  * Read tools the model may call. `tracker_status` is left out because it reports the profile's
@@ -182,6 +192,11 @@ export interface ChatServiceContext {
   assistant: ILLMAssistant;
   /** The profile's write lock; a confirmed change runs under it like every other write. */
   writeLock: AsyncLock;
+  /**
+   * Called after a full-access answer saved a change. The stream route is not observed as a
+   * write, so this is how automatic device sync learns about it.
+   */
+  onLocalWrite?: () => void;
 }
 
 export class ChatService {
@@ -310,6 +325,7 @@ export class ChatService {
       const steps: ChatToolStep[] = [];
       let delivered = false;
       let changes = 0;
+      let resultChars = 0;
       const system = () => [
         SYSTEM_INSTRUCTION,
         `${hint ? 'Use' : 'Fallback language:'} ${lang === 'zh' ? 'Chinese' : 'English'} for the response and every link label, unless the user requests or uses another language.${request.dataAccess !== false && request.page ? ' Current page: #' + request.page + '.' : ''}`,
@@ -361,16 +377,25 @@ export class ChatService {
           throw new LLMError('CHAT_UNAVAILABLE', 'The AI provider kept requesting data instead of answering. Try again.', 503);
         }
         steps.push({ role: 'assistant', toolCalls: result.toolCalls, replay: result.replay });
+        let lookups = 0;
         for (const call of result.toolCalls) {
           // Only what this turn offered runs; with data access off that is nothing at all.
           const offered = tools.find(spec => spec.name === call.name);
           let content: string;
+          // Every call still gets a result: providers reject a turn with an unanswered call.
           if (round === MAX_TOOL_ROUNDS) {
             content = 'LOOKUP_LIMIT: No more lookups are available for this answer. Answer now with what you have.';
           } else if (!offered) {
             content = `UNKNOWN_TOOL: ${call.name} is not available.`;
           } else if (!actionSpecs.includes(offered)) {
-            content = await this.runTool(call, emit);
+            if (++lookups > MAX_LOOKUPS_PER_ROUND) {
+              content = `LOOKUP_LIMIT: Only the first ${MAX_LOOKUPS_PER_ROUND} lookups of a turn run. Request this again next turn only if you still need it.`;
+            } else if (resultChars >= TOOL_RESULT_BUDGET_CHARS) {
+              content = 'LOOKUP_LIMIT: This answer has used its lookup budget. Answer now with what you have.';
+            } else {
+              content = await this.runTool(call, emit, TOOL_RESULT_BUDGET_CHARS - resultChars);
+              resultChars += content.length;
+            }
           } else if (changes >= MAX_ACTIONS_PER_ANSWER) {
             content = `ACTION_LIMIT: One answer can handle at most ${MAX_ACTIONS_PER_ANSWER} changes. Ask the user to make another request for the rest.`;
           } else {
@@ -392,8 +417,10 @@ export class ChatService {
    *
    * Only tools that were offered run; anything else, malformed arguments and tool failures come
    * back as a coded message the model can act on, so one bad call does not end the answer.
+   *
+   * @param remaining Characters left in the answer's lookup budget; the result is cut to fit.
    */
-  private async runTool(call: ChatToolCall, emit: (event: ChatStreamEvent) => void): Promise<string> {
+  private async runTool(call: ChatToolCall, emit: (event: ChatStreamEvent) => void, remaining: number): Promise<string> {
     const spec = this.toolSpecs.find(tool => tool.name === call.name);
     const tool = spec && this.tools.get(spec.name as ChatToolName);
     if (!tool) return `UNKNOWN_TOOL: ${call.name} is not available.`;
@@ -411,8 +438,9 @@ export class ChatService {
     } catch (error) {
       text = toolError(error).content[0]?.text ?? 'MCP_QUERY_FAILED: The lookup failed.';
     }
-    return text.length > TOOL_RESULT_CHARS
-      ? `${text.slice(0, TOOL_RESULT_CHARS)}\n[Cut at ${TOOL_RESULT_CHARS} characters. Ask for a smaller page or a narrower filter to see the rest.]`
+    const limit = Math.min(TOOL_RESULT_CHARS, remaining);
+    return text.length > limit
+      ? `${text.slice(0, limit)}\n[Cut at ${limit} characters. Ask for a smaller page or a narrower filter to see the rest.]`
       : text;
   }
 
@@ -474,6 +502,7 @@ export class ChatService {
       const action = { id: randomUUID(), name: tool.name, args, labels };
       if (assertCanApply) {
         const { undo } = await this.apply(action, assertCanApply);
+        this.ctx.onLocalWrite?.();
         emit({ type: 'action-applied', action, ...(undo ? { undo } : {}) });
         return `${ACTION_APPLIED}: The requested change succeeded. The user can see the result in the conversation.`;
       }
