@@ -12,7 +12,7 @@ const candidates = [
 ].filter(Boolean);
 const appBinaryPath = candidates.find(candidate => fs.existsSync(candidate)) ?? candidates[0];
 export const config={
-  runner:'local', specs:['./native.e2e.mjs'], maxInstances:1,
+  runner:'local', specs:['./native.e2e.mjs','./practice-browser.e2e.mjs'], maxInstances:1,
   services:[['@wdio/tauri-service',{appBinaryPath,driverProvider:'embedded'}]],
   capabilities:[{browserName:'tauri','tauri:options':{application:appBinaryPath}}],
   framework:'mocha', reporters:['spec'], logLevel:'warn',

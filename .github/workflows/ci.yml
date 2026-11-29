@@ -216,7 +216,7 @@ jobs:
         run: |
           ls -la "apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/"
           chmod +x "apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/LeetCode Tracker.app/Contents/MacOS/leetcode-tracker-desktop"
-      - name: Run real WKWebView migration flow
+      - name: Run real WKWebView migration and practice workspace flows
         working-directory: tests/desktop
         env:
           TAURI_APP_PATH: ${{ github.workspace }}/apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/LeetCode Tracker.app/Contents/MacOS/leetcode-tracker-desktop

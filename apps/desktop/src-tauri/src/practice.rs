@@ -9,7 +9,18 @@ use tauri::{
     WebviewBuilder, WebviewUrl, WebviewWindowBuilder,
 };
 
+/// Label prefix of the practice view. Each open gets a new label: closing is asynchronous, and a
+/// view that shared its label with a predecessor still being closed could be left registered
+/// without a native view, refusing every later command.
 const LABEL: &str = "practice-page";
+static PAGE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PAGE_LABEL: Mutex<Option<String>> = Mutex::new(None);
+
+/// The practice view that is open now, if any.
+fn page(app: &AppHandle) -> Option<tauri::Webview> {
+    let label = PAGE_LABEL.lock().ok()?.clone()?;
+    app.get_webview(&label)
+}
 /// Label prefix of sign-in popups. Each popup gets a new label, so a replacement never waits for
 /// the window it replaces to finish closing.
 const SIGN_IN: &str = "practice-sign-in";
@@ -26,9 +37,24 @@ fn standard_https(url: &Url) -> bool {
         && url.password().is_none()
 }
 
+/// The stand-in for leetcode.com that the native tests serve on this machine, so they do not
+/// depend on the real site answering. Only the test build accepts it.
+#[cfg(feature = "desktop-e2e")]
+fn test_site(url: &Url) -> bool {
+    url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port() == Some(38917)
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 /// The embedded view supports leetcode.com only. Links to other LeetCode sites open in the
 /// system browser.
 fn leetcode(url: &Url) -> bool {
+    #[cfg(feature = "desktop-e2e")]
+    if test_site(url) {
+        return true;
+    }
     standard_https(url) && url.host_str() == Some("leetcode.com")
 }
 
@@ -163,7 +189,11 @@ pub async fn practice_open(app: AppHandle, url: String, viewport: Viewport) -> R
     close_views(&app)?;
     let popup_app = app.clone();
     let link_app = app.clone();
-    let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(url))
+    let label = format!("{LABEL}-{}", PAGE_COUNT.fetch_add(1, Ordering::Relaxed));
+    if let Ok(mut current) = PAGE_LABEL.lock() {
+        *current = Some(label.clone());
+    }
+    let builder = WebviewBuilder::new(label, WebviewUrl::External(url))
         .zoom_hotkeys_enabled(false)
         .on_new_window(move |target, features| {
             if !sign_in(&target) {
@@ -227,7 +257,7 @@ pub async fn practice_layout(
     focus_page: bool,
     zoom: Option<f64>,
 ) -> Result<(), String> {
-    let view = app.get_webview(LABEL).ok_or("Practice page is closed")?;
+    let view = page(&app).ok_or("Practice page is closed")?;
     if let Some(zoom) = zoom {
         if !(0.8..=2.0).contains(&zoom) {
             return Err("Invalid page zoom".into());
@@ -267,7 +297,7 @@ fn current_problem_link(url: &Url) -> Option<String> {
 
 #[tauri::command]
 pub async fn practice_location(app: AppHandle) -> Result<Option<String>, String> {
-    let view = app.get_webview(LABEL).ok_or("Practice page is closed")?;
+    let view = page(&app).ok_or("Practice page is closed")?;
     let current = view.url().map_err(|e| e.to_string())?;
     Ok(current_problem_link(&current))
 }
@@ -276,7 +306,7 @@ pub async fn practice_location(app: AppHandle) -> Result<Option<String>, String>
 #[cfg(feature = "desktop-e2e")]
 #[tauri::command]
 pub async fn practice_test_history(app: AppHandle, back: bool) -> Result<(), String> {
-    let view = app.get_webview(LABEL).ok_or("Practice page is closed")?;
+    let view = page(&app).ok_or("Practice page is closed")?;
     view.eval(if back {
         "history.back()"
     } else {
@@ -309,7 +339,7 @@ fn finish_sign_in(app: &AppHandle, label: &str) {
         if let Some(popup) = handle.get_webview_window(&label) {
             let _ = popup.destroy();
         }
-        if let Some(view) = handle.get_webview(LABEL) {
+        if let Some(view) = page(&handle) {
             if let Ok(current) = view.url() {
                 let _ = view.navigate(current);
             }
@@ -334,7 +364,7 @@ fn follow_link(app: &AppHandle, request: &Url) {
     }
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Some(view) = handle.get_webview(LABEL) {
+        if let Some(view) = page(&handle) {
             let _ = view.navigate(target);
         }
     });
@@ -342,8 +372,13 @@ fn follow_link(app: &AppHandle, request: &Url) {
 
 pub fn close_views(app: &AppHandle) -> Result<(), String> {
     close_sign_in(app);
-    if let Some(view) = app.get_webview(LABEL) {
-        view.close().map_err(|e| e.to_string())?;
+    if let Ok(mut current) = PAGE_LABEL.lock() {
+        *current = None;
+    }
+    for (label, view) in app.webviews() {
+        if label.starts_with(LABEL) {
+            view.close().map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
