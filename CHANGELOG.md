@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.6.0]
+
+- Store AI chat conversations in the profile database, so local backups include them. Existing browser-stored conversations move on first start. Migration files and device sync still leave conversations out. Undo of an AI change survives a restart.
+- Keep section replacements reviewable under automatic saving, undo AI-created practice records all at once, report automatic saves to device sync and bound each answer's lookups.
+- Close finished sign-in popups and reload the problem signed in. Open off-site links in the browser, recognize contest problems and load macOS bot checks inside the page. Reopening a problem no longer leaves the toolbar stuck.
+- Open problems on leetcode.cn and other LeetCode sites in the system browser; the embedded view supports leetcode.com only.
+
+See the [1.6.0 release notes](docs/releases/1.6.0.md).
+
 ## [1.5.1]
 
 - Bring the catalog, Favorites and Goal lists together in Problems. Search, sort and page through large collections, and keep selections while switching pages or filters.

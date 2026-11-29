@@ -1,5 +1,11 @@
 # Implementation status
 
+## Release 1.6.0
+
+AI chat conversations move from browser storage into a device-local `chat_threads` table, outside migration files, device sync and the sync content hash. Chat changes gain a per-answer lookup budget, confirmation for section replacement, all-or-nothing undo of practice records and restart-safe undo details. The embedded practice view supports leetcode.com only, closes finished sign-in popups and gives every opened view its own webview label. [Release notes](releases/1.6.0.md)
+
+Local Windows checks passed type checking, the production build, documentation links and 846 application, renderer and bundled-sidecar tests, plus Rust formatting, 23 native unit tests and Clippy with and without the test feature. The embedded practice spec passed six consecutive runs against a local WebView2 test build using a stand-in problem site. The macOS WKWebView run of that spec, real LeetCode sign-in through GitHub or Google, and moving real browser-stored conversations remain to be confirmed on devices. [Candidate CI](https://github.com/Yide-Milo-Li/LeetCode-Tracker/pull/4/checks)
+
 ## Release 1.5.1
 
 The Problems workspace groups the catalog, Favorites and Goal lists. Notes can sort and group problems and format Markdown from the toolbar or keyboard. A shared goal check can reuse an imported completion from Today's strategy. The candidate also reduces startup JavaScript, cancels stale searches, caches statistics and groups routine edits into background backups. [Release notes](releases/1.5.1.md)
