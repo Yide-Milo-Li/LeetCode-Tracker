@@ -112,7 +112,7 @@ const ACTIONS_INSTRUCTION = `- Use a change tool only when the user asked for th
 - Any other change (editing today's plan, deleting or editing records, strategies, settings) is outside what you can do: say so, and tell the user where in the app to do it.`;
 
 const CONFIRM_ACTIONS_INSTRUCTION = '- You can propose four kinds of change using the available change tools. A proposal shows a card and writes only if the user confirms it. Say in one sentence what the card will do. Report a change as saved only when the conversation shows it was applied.';
-const FULL_ACCESS_INSTRUCTION = '- Full access is on for this request. The available change tools save immediately without a confirmation card. Report a change as saved only if its tool result says ACTION_APPLIED. Never repeat an applied change in the same answer.';
+const FULL_ACCESS_INSTRUCTION = '- Full access is on for this request. The available change tools save immediately without a confirmation card, except that replacing a note section shows a card. Report a change as saved only if its tool result says ACTION_APPLIED. Never repeat an applied change in the same answer.';
 
 /** Successful tool result codes, used to count changes against the per-answer limit. */
 const AWAITING_CONFIRMATION = 'AWAITING_CONFIRMATION';
@@ -125,6 +125,16 @@ const NO_TOOLS_INSTRUCTION = '- You cannot read other tracker data and you canno
 type JsonObject = Record<string, unknown>;
 const record = (value: unknown): JsonObject | null =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : null;
+
+/** Whether a call asks to replace a note section; unreadable arguments are rejected later. */
+function replacesNoteSection(call: ChatToolCall): boolean {
+  if (call.name !== 'tracker_patch_note') return false;
+  try {
+    return record(JSON.parse(call.arguments))?.mode === 'replace';
+  } catch {
+    return false;
+  }
+}
 
 /** Why a proposal could not be applied; `status` is the HTTP status the route answers with. */
 export class ChatActionError extends Error {
@@ -228,7 +238,8 @@ export class ChatService {
       ...spec, description: `Propose this change: ${spec.description} The user sees a card; nothing is written until they confirm.`,
     }));
     this.fullAccessActionSpecs = actionSpecs.map(spec => ({
-      ...spec, description: `${spec.description} This change is saved immediately when the tool succeeds.`,
+      ...spec, description: `${spec.description} This change is saved immediately when the tool succeeds.${
+        spec.name === 'tracker_patch_note' ? ' Replacing a section still shows the user a card to confirm.' : ''}`,
     }));
   }
 
@@ -322,6 +333,7 @@ export class ChatService {
           { tools: [] as ChatToolSpec[], rules: [NO_TOOLS_INSTRUCTION] },
         ];
       let offer = 0;
+      let retriedOffer = false;
       const steps: ChatToolStep[] = [];
       let delivered = false;
       let changes = 0;
@@ -360,10 +372,17 @@ export class ChatService {
           });
         } catch (error) {
           // A gateway or model that rejects tool definitions can still answer with fewer of them:
-          // first without the change tools, whose schemas ask the most, then without any.
-          const retry = round === 0 && offer < offers.length - 1 && !delivered && !signal.aborted
+          // first without the change tools, whose schemas ask the most, then without any. A
+          // failure that is not a refusal, such as a dropped connection, first gets one more try
+          // with the same tools, so a brief outage does not cost the answer its lookups.
+          const unavailable = round === 0 && !delivered && !signal.aborted
             && error instanceof LLMError && error.code === 'CHAT_UNAVAILABLE';
-          if (!retry) throw error;
+          if (unavailable && !error.requestRejected && !retriedOffer) {
+            retriedOffer = true;
+            round -= 1;
+            continue;
+          }
+          if (!unavailable || offer >= offers.length - 1) throw error;
           offer += 1;
           round -= 1;
           continue;
@@ -399,7 +418,10 @@ export class ChatService {
           } else if (changes >= MAX_ACTIONS_PER_ANSWER) {
             content = `ACTION_LIMIT: One answer can handle at most ${MAX_ACTIONS_PER_ANSWER} changes. Ask the user to make another request for the rest.`;
           } else {
-            content = await this.runAction(call, emit, fullAccess ? assertActiveRequest : undefined);
+            // Replacing a note section discards the user's own text, and its undo lives only in
+            // memory, so it is shown for confirmation even with full access.
+            const direct = fullAccess && !replacesNoteSection(call);
+            content = await this.runAction(call, emit, direct ? assertActiveRequest : undefined);
             if (content.startsWith(AWAITING_CONFIRMATION) || content.startsWith(ACTION_APPLIED)) changes += 1;
           }
           steps.push({ role: 'tool', callId: call.id, name: call.name, content });

@@ -126,7 +126,9 @@ export function PracticeBrowser({ initial, location, onLocation, lang, open, bus
         const viewport = rect.width > 0 && rect.height > 0
           ? { width: rect.width, height: rect.height, viewportWidth: window.innerWidth }
           : null;
-        const key = JSON.stringify(viewport);
+        // The native bounds are device pixels, so a new display scale needs a new layout even
+        // when the CSS size stays the same.
+        const key = JSON.stringify([viewport, window.devicePixelRatio]);
         const focusNow = focusPage;
         focusPage = false;
         if (!created) {
@@ -151,12 +153,23 @@ export function PracticeBrowser({ initial, location, onLocation, lang, open, bus
     observer.observe(node);
     window.addEventListener('resize', resized);
     function resized() { update(false); }
+    // Moving the window to a display with another scale fires no resize when the CSS size is
+    // unchanged. A resolution query matches one scale only, so it is renewed after each change.
+    let scale: MediaQueryList | undefined;
+    const watchScale = () => {
+      scale?.removeEventListener('change', rescaled);
+      scale = typeof window.matchMedia === 'function' ? window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`) : undefined;
+      scale?.addEventListener('change', rescaled);
+    };
+    function rescaled() { watchScale(); update(false); }
+    watchScale();
     update(!previousOpen.current);
     return () => {
       alive = false;
       observer.disconnect();
       stopFollowing?.();
       window.removeEventListener('resize', resized);
+      scale?.removeEventListener('change', rescaled);
       syncLayout.current = () => {};
       void schedule(() => practiceCommand('practice_close')).catch(() => {});
     };

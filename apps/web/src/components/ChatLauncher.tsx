@@ -266,7 +266,9 @@ export function ChatLauncher({ lang, page, onOpenAiSettings, ask = null, sidebar
 
   const draftIds = new Set(noteStatuses.keys());
   for (const [id, insert] of insertions) if (insert.text !== null) draftIds.add(id);
-  useEffect(() => { if (!draftIds.size) setDiscardRequest(null); }, [draftIds.size]);
+  // A request to leave waits while a note is saving. Once nothing is left unsaved it goes ahead,
+  // so the reader does not have to ask again.
+  useEffect(() => { if (!draftIds.size) discardRequest?.(); }, [draftIds.size]);
   if (practice) {
     const problem = typeof practice.location === 'object' ? practice.location : null;
     const before = problem ? sessionHistory.current.get(problem.frontendId) : undefined;

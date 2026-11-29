@@ -1,13 +1,23 @@
 //! A remote LeetCode view beside the trusted renderer. The renderer owns its lifetime and layout.
 use reqwest::Url;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::{
     webview::NewWindowResponse, AppHandle, Manager, PhysicalPosition, PhysicalSize, Rect,
     WebviewBuilder, WebviewUrl, WebviewWindowBuilder,
 };
 
 const LABEL: &str = "practice-page";
+/// Label prefix of sign-in popups. Each popup gets a new label, so a replacement never waits for
+/// the window it replaces to finish closing.
 const SIGN_IN: &str = "practice-sign-in";
+static SIGN_IN_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Shortest gap between two links the practice page hands to the system browser, so a page
+/// cannot flood the desktop with browser tabs.
+const EXTERNAL_LINK_GAP: Duration = Duration::from_secs(1);
+static LAST_EXTERNAL_LINK: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn standard_https(url: &Url) -> bool {
     url.scheme() == "https"
@@ -58,8 +68,40 @@ fn embedded_frame(url: &Url) -> bool {
         }
 }
 
+/// Where the practice view may load: LeetCode, its sign-in pages and the frames they embed.
+fn allowed(url: &Url) -> bool {
+    leetcode(url) || sign_in(url) || embedded_frame(url)
+}
+
+/// Open a link that leaves LeetCode in the system browser, at most once per
+/// [`EXTERNAL_LINK_GAP`]. Only plain HTTPS addresses qualify.
+fn open_elsewhere(url: &Url) {
+    if !standard_https(url) {
+        return;
+    }
+    let now = Instant::now();
+    let Ok(mut last) = LAST_EXTERNAL_LINK.lock() else {
+        return;
+    };
+    if last.is_some_and(|at| now.duration_since(at) < EXTERNAL_LINK_GAP) {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let _ = crate::open_in_system_browser(url);
+}
+
+/// Problem pages, including a contest's copy of a problem. Both name the catalog slug.
 fn problem_slug(url: &Url) -> Option<&str> {
-    let slug = url.path().strip_prefix("/problems/")?.split('/').next()?;
+    let path = url.path();
+    let rest = match path.strip_prefix("/contest/") {
+        Some(contest) => {
+            let (_, rest) = contest.split_once('/')?;
+            rest
+        }
+        None => path.strip_prefix('/')?,
+    };
+    let slug = rest.strip_prefix("problems/")?.split('/').next()?;
     (!slug.is_empty() && slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
         .then_some(slug)
 }
@@ -112,22 +154,25 @@ pub async fn practice_open(app: AppHandle, url: String, viewport: Viewport) -> R
     let bounds = viewport.bounds(window.inner_size().map_err(|e| e.to_string())?)?;
     close_views(&app)?;
     let popup_app = app.clone();
+    let link_app = app.clone();
     let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(url))
         .zoom_hotkeys_enabled(false)
         .on_new_window(move |target, features| {
-            if !sign_in(&target) || popup_app.get_window(SIGN_IN).is_some() {
+            if !sign_in(&target) {
+                // A new tab that leaves the sign-in flow belongs in the system browser.
+                open_elsewhere(&target);
                 return NewWindowResponse::Deny;
             }
+            // A new attempt replaces an abandoned one, which would otherwise block every retry.
+            close_sign_in(&popup_app);
+            let label = format!("{SIGN_IN}-{}", SIGN_IN_COUNT.fetch_add(1, Ordering::Relaxed));
             // WebKit needs the opener's window features for a federated sign-in callback.
-            let popup =
-                WebviewWindowBuilder::new(&popup_app, SIGN_IN, WebviewUrl::External(target))
-                    .window_features(features)
-                    .title("LeetCode")
-                    .on_navigation(|next| {
-                        leetcode(next) || sign_in(next) || embedded_frame(next)
-                    })
-                    .on_new_window(|_, _| NewWindowResponse::Deny)
-                    .build();
+            let popup = WebviewWindowBuilder::new(&popup_app, label, WebviewUrl::External(target))
+                .window_features(features)
+                .title("LeetCode")
+                .on_navigation(allowed)
+                .on_new_window(|_, _| NewWindowResponse::Deny)
+                .build();
             match popup {
                 Ok(window) => NewWindowResponse::Create { window },
                 Err(_) => NewWindowResponse::Deny,
@@ -144,11 +189,12 @@ pub async fn practice_open(app: AppHandle, url: String, viewport: Viewport) -> R
                         let direction = &next.path()[1..];
                         let _ = main.eval(format!("window.dispatchEvent(new CustomEvent('lct-practice-zoom', {{detail:'{direction}'}}))"));
                     }
+                    "/open" => follow_link(&link_app, next),
                     _ => {}
                 }
                 return false;
             }
-            leetcode(next) || sign_in(next) || embedded_frame(next)
+            allowed(next)
         })
         // Only the explicit shortcut crosses views. Page contents, editor input and cookies stay on the site.
         .initialization_script(include_str!("practice-shortcut.js"));
@@ -228,10 +274,40 @@ pub async fn practice_close(app: AppHandle) -> Result<(), String> {
     close_views(&app)
 }
 
-pub fn close_views(app: &AppHandle) -> Result<(), String> {
-    if let Some(popup) = app.get_window(SIGN_IN) {
-        popup.destroy().map_err(|e| e.to_string())?;
+/// Destroy every sign-in popup; one that is already closing is skipped.
+fn close_sign_in(app: &AppHandle) {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with(SIGN_IN) {
+            let _ = window.destroy();
+        }
     }
+}
+
+/// A link the page script routed here because it leaves LeetCode. Pages the view may load
+/// still open in place, such as a sign-in provider; every other HTTPS link opens in the system
+/// browser. Navigation waits until the current navigation callback has returned.
+fn follow_link(app: &AppHandle, request: &Url) {
+    let Some(target) = request
+        .query_pairs()
+        .find(|(name, _)| name == "url")
+        .and_then(|(_, value)| Url::parse(&value).ok())
+    else {
+        return;
+    };
+    if !allowed(&target) {
+        open_elsewhere(&target);
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(view) = handle.get_webview(LABEL) {
+            let _ = view.navigate(target);
+        }
+    });
+}
+
+pub fn close_views(app: &AppHandle) -> Result<(), String> {
+    close_sign_in(app);
     if let Some(view) = app.get_webview(LABEL) {
         view.close().map_err(|e| e.to_string())?;
     }
@@ -253,6 +329,13 @@ mod tests {
                 None,
             ),
             ("https://leetcode.com.evil.test/problems/test/", None),
+            (
+                "https://leetcode.com/contest/weekly-contest-400/problems/two-sum/description/",
+                Some("https://leetcode.com/problems/two-sum/"),
+            ),
+            ("https://leetcode.com/contest/weekly-contest-400/", None),
+            ("https://leetcode.com/contest/problems/two-sum/", None),
+            ("https://leetcode.com/discuss/problems/two-sum/", None),
         ] {
             assert_eq!(
                 current_problem_link(&Url::parse(url).unwrap()).as_deref(),

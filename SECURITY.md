@@ -2,7 +2,7 @@
 
 ## Runtime and data boundary
 
-The Tauri host exposes restricted IPC operations and keeps its random loopback session token outside the renderer. Native save dialogs authorize export destinations; external links use a parsed HTTPS host allowlist and the platform URL handler. Source-mode browser hosting uses a separate startup path and does not inherit the native session boundary.
+The Tauri host exposes restricted IPC operations and keeps its random loopback session token outside the renderer. Native save dialogs authorize export destinations; external links use a parsed HTTPS host allowlist and the platform URL handler. The embedded practice page has no IPC access. Links on it that leave LeetCode go to the platform URL handler when they are plain HTTPS addresses, at most one per second. Source-mode browser hosting uses a separate startup path and does not inherit the native session boundary.
 
 Provider keys are stored in local SQLite without OS credential encryption. Raw SQLite backups may contain them. Portable snapshot bundles omit keys, and incoming bundle key fields are ignored. A configured AI provider or gateway receives the relevant task inputs and its API credential; local-first storage does not mean every AI operation is offline. Privileged local software is outside this boundary.
 

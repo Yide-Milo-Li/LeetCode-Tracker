@@ -61,6 +61,17 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+/**
+ * Whether a provider failure is a 4xx refusal of the request. Providers report the HTTP status
+ * as an `[NNN]` message prefix or, in SDK errors, a numeric `status`. Network failures and 5xx
+ * answers are not refusals.
+ */
+function rejectedRequest(error: Error): boolean {
+  const status = (error as { status?: unknown }).status;
+  const code = typeof status === 'number' ? status : Number(/^\[(\d{3})\]/.exec(error.message)?.[1]);
+  return code >= 400 && code < 500;
+}
+
 /** Stop waiting at the request deadline even if a custom transport ignores AbortSignal. */
 async function generateWithAbort(provider: ILLMProvider, params: import('./types.ts').GenerateContentParams) {
   let onAbort: () => void = () => {};
@@ -993,6 +1004,7 @@ Return ONLY valid JSON conforming to the schema.`;
     });
     aborted.catch(() => {});
 
+    let lastRejected = false;
     try {
       for (const model of models) {
         if (controller.signal.aborted) break;
@@ -1040,6 +1052,7 @@ Return ONLY valid JSON conforming to the schema.`;
           if (/429|402|quota|balance|usage_limit/i.test(error.message)) throw new LLMError('CHAT_QUOTA', 'AI provider quota was exceeded.', 429, providerType);
           if (delivered) throw new LLMError('CHAT_INTERRUPTED', 'The answer was interrupted.', 502, providerType);
           // Nothing was shown yet: another configured model may still answer.
+          lastRejected = rejectedRequest(error);
         } finally {
           operation.usages.push(usage);
           emitDiagnostic(this.diagnosticSink, { version: 1, at: started, operationId: operation.id, purpose: 'chat',
@@ -1048,7 +1061,7 @@ Return ONLY valid JSON conforming to the schema.`;
         }
       }
       if (cancelled) throw new LLMError('CHAT_CANCELLED', 'The chat request was cancelled.', 499, providerType);
-      throw new LLMError('CHAT_UNAVAILABLE', 'The AI provider could not answer. Try again.', 503, providerType);
+      throw new LLMError('CHAT_UNAVAILABLE', 'The AI provider could not answer. Try again.', 503, providerType, { requestRejected: lastRejected });
     } finally {
       clearTimeout(idleTimer);
       params.abortSignal?.removeEventListener('abort', onCancel);

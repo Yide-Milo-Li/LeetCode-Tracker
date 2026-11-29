@@ -756,10 +756,13 @@ it('continues a problem chat in the workspace and drafts from this visit alone w
   const note = () => ({ questionId: '42', questionFrontendId: '42', updatedAt: 1, content: saved });
   mock.method(api, 'getSettings', async () => ({ notesFormatOnSave: false }));
   mock.method(api, 'getNote', async (id: string) => ({ note: id === '42' ? note() : null, contentHash: 'base' }));
+  /** Set to hold the next save until it settles. */
+  let saveGate: Promise<void> | null = null;
   const save = mock.method(api, 'upsertNote', async (id: string, text: string, hash: string) => {
     if (id === '15') return { note: { ...note(), questionFrontendId: id, content: text }, contentHash: 'other' };
     assert.equal(id, '42');
     assert.equal(hash, 'base');
+    if (saveGate) await saveGate;
     saved = text;
     return { note: note(), contentHash: 'saved' };
   });
@@ -903,10 +906,16 @@ it('continues a problem chat in the workspace and drafts from this visit alone w
     await waitFor(() => assert.match(requests.at(-1)!.messages[0].content, /One more rain question/));
     assert.doesNotMatch(requests.at(-1)!.messages[0].content, /A question for 3Sum|Old visit only/);
     await clickTab('Note');
+    // Leaving while the note is still saving waits for the save, then leaves without a second click.
+    let finishSave!: () => void;
+    saveGate = new Promise<void>(resolve => { finishSave = resolve; });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save note' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Back to LCT' })); });
+    assert.equal(screen.queryByRole('alert'), null);
+    assert.equal(calls.includes('practice_close'), false);
+    await act(async () => { finishSave(); });
     await waitFor(() => assert.equal(saved, 'Unfinished rain note'));
     assert.equal(calls.filter(name => name === 'practice_open').length, 1);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Back to LCT' })); });
     await waitFor(() => assert.ok(calls.includes('practice_close')));
   } finally {
     cleanup();

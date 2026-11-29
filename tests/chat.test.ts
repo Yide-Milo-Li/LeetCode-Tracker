@@ -520,6 +520,18 @@ test('the assistant maps provider failures to stable chat codes without trying o
     (error: unknown) => error instanceof LLMError && error.code === 'CHAT_NOT_CONFIGURED');
 });
 
+test('an unavailable chat answer says whether the provider refused the request', async () => {
+  const single = { provider: 'openai' as const, apiKey: 'sk-synthetic', model: 'gpt-6-luna' };
+  const failure = (respond: () => Promise<Response>) => withFetch(respond, async () =>
+    new LLMAssistant(single).streamChat({ systemInstruction: 's', messages: turns, onDelta: () => {} }).then(() => null, error => error));
+  const refused = await failure(async () => new Response(JSON.stringify({ error: { message: 'Invalid schema for function' } }), { status: 400 }));
+  assert.ok(refused instanceof LLMError && refused.code === 'CHAT_UNAVAILABLE', String(refused));
+  assert.equal(refused.requestRejected, true);
+  const dropped = await failure(async () => { throw new TypeError('fetch failed'); });
+  assert.ok(dropped instanceof LLMError && dropped.code === 'CHAT_UNAVAILABLE', String(dropped));
+  assert.equal(dropped.requestRejected, undefined);
+});
+
 test('the assistant stops a cancelled or stalled chat stream', async () => {
   /** A stream that sends one fragment and then never finishes until its request is aborted. */
   const stalled = async (_url: string, init: RequestInit) => new Response(new ReadableStream<Uint8Array>({
@@ -645,8 +657,9 @@ test('a long lookup result is cut, endless lookups are stopped and a tool refusa
   await endless.app.close();
 
   // A provider or gateway that rejects tool definitions still answers without them.
+  const refused = () => new LLMError('CHAT_UNAVAILABLE', 'The AI provider could not answer. Try again.', 503, 'openai', { requestRejected: true });
   const picky = await chatApp(async params => {
-    if (params.tools) throw new LLMError('CHAT_UNAVAILABLE', 'The AI provider could not answer. Try again.', 503, 'openai');
+    if (params.tools) throw refused();
     params.onDelta('Plain answer.');
     return { model: 'm', provider: 'openai', usage };
   });
@@ -657,7 +670,7 @@ test('a long lookup result is cut, endless lookups are stopped and a tool refusa
   assert.match(picky.calls[2].systemInstruction, /You cannot read other tracker data/);
   // A provider that only refuses the change tools keeps the lookups, and the model is told it can only read.
   const readOnly = await chatApp(async params => {
-    if (params.tools?.some(tool => tool.name === 'tracker_patch_note')) throw new LLMError('CHAT_UNAVAILABLE', 'The AI provider could not answer. Try again.', 503, 'openai');
+    if (params.tools?.some(tool => tool.name === 'tracker_patch_note')) throw refused();
     params.onDelta('Read-only answer.');
     return { model: 'm', provider: 'openai', usage };
   });
@@ -667,6 +680,21 @@ test('a long lookup result is cut, endless lookups are stopped and a tool refusa
   assert.match(readOnly.calls[1].systemInstruction, /say that you can only read/);
   assert.doesNotMatch(readOnly.calls[1].systemInstruction, /propose four kinds of change/);
   await readOnly.app.close();
+  // A failure that is not a refusal gets one more try with every tool before any is dropped.
+  let outages = 1;
+  const blip = await chatApp(async params => {
+    if (outages-- > 0) throw new LLMError('CHAT_UNAVAILABLE', 'The AI provider could not answer. Try again.', 503, 'openai');
+    params.onDelta('Back.');
+    return { model: 'm', provider: 'openai', usage };
+  });
+  await post(blip.app, { messages: [{ role: 'user', content: 'hi' }] });
+  assert.deepEqual(blip.calls.map(call => call.tools?.length ?? 0), [CHAT_TOOL_NAMES.length + CHAT_ACTION_NAMES.length, CHAT_TOOL_NAMES.length + CHAT_ACTION_NAMES.length]);
+  // A lasting outage still ends with fewer tools, at the cost of that one extra try.
+  outages = 3;
+  blip.calls.length = 0;
+  await post(blip.app, { messages: [{ role: 'user', content: 'hi' }] });
+  assert.deepEqual(blip.calls.map(call => call.tools?.length ?? 0), [CHAT_TOOL_NAMES.length + CHAT_ACTION_NAMES.length, CHAT_TOOL_NAMES.length + CHAT_ACTION_NAMES.length, CHAT_TOOL_NAMES.length, 0]);
+  await blip.app.close();
   // Other failures, and a failure after text was shown, are not retried.
   const quota = await chatApp(async () => { throw new LLMError('CHAT_QUOTA', 'AI provider quota was exceeded.', 429, 'openai'); });
   await post(quota.app, { messages: [{ role: 'user', content: 'hi' }] });
@@ -704,6 +732,37 @@ test('one turn runs a bounded number of lookups within the answer budget', async
   for (const content of results.slice(MAX_LOOKUPS_PER_ROUND)) {
     assert.match(content, new RegExp(`^LOOKUP_LIMIT: Only the first ${MAX_LOOKUPS_PER_ROUND} lookups of a turn run\\.`));
   }
+  await app.close();
+});
+
+test('full access still asks before replacing a note section', async () => {
+  let hash = '';
+  const { app, calls } = await chatApp(async params => {
+    if (calls.length === 1) {
+      return toolTurn(['replace', 'append'].map(mode => ({
+        id: mode, name: 'tracker_patch_note',
+        arguments: JSON.stringify({ frontendId: '42', heading: 'Idea', mode, content: `${mode} text.`, expectedContentHash: hash }),
+      })));
+    }
+    params.onDelta('Done.');
+    return { model: 'm', provider: 'openai', usage };
+  });
+  await seedProfile(app);
+  const note = async () => (JSON.parse((await app.inject('/api/v1/notes/42')).payload) as { content?: string; note?: { content: string } });
+  const before = await note();
+  hash = contentHash(before.note?.content ?? before.content ?? '');
+
+  const answer = events((await post(app, { messages: [{ role: 'user', content: 'Rewrite my idea section.' }], writePermission: 'full' })).payload);
+  // The append is saved; the replacement waits on a card.
+  assert.deepEqual(answer.filter(event => event.type === 'action' || event.type === 'action-applied').map(event => event.type), ['action', 'action-applied']);
+  const results = (calls[1].steps ?? []).filter(step => step.role === 'tool').map(step => step.content.split(':')[0]);
+  assert.deepEqual(results, ['AWAITING_CONFIRMATION', 'ACTION_APPLIED']);
+  const after = await note();
+  const content = after.note?.content ?? after.content ?? '';
+  assert.match(content, /append text\./);
+  assert.doesNotMatch(content, /replace text\./);
+  assert.match(content, /Two pointers from both ends\./);
+  assert.match(calls[0].tools?.find(tool => tool.name === 'tracker_patch_note')?.description ?? '', /Replacing a section still shows the user a card/);
   await app.close();
 });
 
