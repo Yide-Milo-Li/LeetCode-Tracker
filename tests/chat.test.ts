@@ -7,7 +7,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { CatalogStore } from '../packages/database/src/store.ts';
+import { computeContentHash } from '../packages/database/src/device-sync.ts';
+import { CHAT_THREADS_MAX_STORED, CHAT_THREAD_MAX_CHARS } from '../packages/contracts/src/chat-threads.ts';
 import { buildApp } from '../apps/server/src/app.ts';
 import { LLMAssistant } from '../apps/server/src/llm/assistant.ts';
 import { GeminiProvider } from '../apps/server/src/llm/providers/gemini.ts';
@@ -1337,4 +1342,74 @@ test('the assistant passes tools through and returns the tool calls of the turn'
     assert.ok(result.replay);
     assert.deepEqual(requests[0].tools, [{ type: 'function', function: lookup }]);
   });
+});
+
+test('conversations are stored on the device, outside migration files and the sync content hash', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'chat-threads-'));
+  const store = new CatalogStore(new DatabaseSync(':memory:'), { backupDir: join(dir, 'backups'), skipBackup: true });
+  const app = await buildApp({ store, disableStatic: true, geminiAssistant: stubAssistant(async () => { throw new Error('unused'); }).assistant });
+  t.after(async () => { await app.close(); rmSync(dir, { recursive: true, force: true }); });
+  const read = async () => (await app.inject({ method: 'GET', url: '/api/v1/chat/threads' })).json() as { threads: Array<{ key: string; entries: unknown[] }> };
+  const save = (payload: object) => app.inject({ method: 'PUT', url: '/api/v1/chat/threads', payload });
+  const turn = (content: string) => ({ id: content, role: 'user', content, state: 'done' });
+  const general = (usedAt: number, ...contents: string[]) => ({ key: 'general', entries: contents.map(turn), usedAt });
+  const about = (frontendId: string, usedAt: number) => ({ key: `problem:${frontendId}`, problem: { frontendId, title: `Problem ${frontendId}` }, entries: [turn('Why?')], usedAt });
+  const hash = () => computeContentHash((store.exportMigrationBundle(5) as { tables: Parameters<typeof computeContentHash>[0] }).tables);
+  const observed = t.mock.method(DeviceSyncService.prototype, 'observeLocalWrite');
+
+  assert.deepEqual(await read(), { threads: [] });
+  const before = hash();
+  assert.deepEqual((await save({ upsert: [general(10, 'Plan my week'), about('42', 20)] })).json(), { ok: true });
+  // Most recently used first, each as it was written.
+  assert.deepEqual(await read(), { threads: [about('42', 20), general(10, 'Plan my week')] });
+
+  // One request replaces and deletes; a key that is not stored is ignored.
+  assert.equal((await save({ upsert: [general(30, 'Plan my week', 'And next week?')], remove: ['problem:42', 'problem:7'] })).statusCode, 200);
+  assert.deepEqual(await read(), { threads: [general(30, 'Plan my week', 'And next week?')] });
+
+  // Malformed or oversized conversations are refused whole, including the valid ones beside them.
+  for (const upsert of [
+    [about('1', 40), { key: 'problem:1', entries: [], usedAt: 40 }],
+    [about('1', 40), { key: 'elsewhere', entries: [], usedAt: 40 }],
+    [about('1', 40), { ...about('2', 40), key: 'problem:3' }],
+    [about('1', 40), general(40, 'x'.repeat(CHAT_THREAD_MAX_CHARS))],
+  ]) {
+    const refused = await save({ upsert });
+    assert.equal(refused.statusCode, 400);
+    assert.equal(refused.json().error, 'INVALID_INPUT');
+  }
+  assert.deepEqual((await read()).threads.map(thread => thread.key), ['general']);
+
+  // Conversations are not part of a snapshot: no bundle table, no hash change, no sync notice.
+  const bundle = store.exportMigrationBundle(5);
+  assert.equal('chat_threads' in bundle.tables, false);
+  assert.doesNotMatch(JSON.stringify(bundle), /Plan my week/);
+  assert.equal(hash(), before);
+  assert.equal(observed.mock.callCount(), 0);
+  // Receiving a snapshot or importing a migration file replaces the profile and keeps them.
+  await store.importSnapshotBundle(bundle);
+  assert.deepEqual((await read()).threads.map(thread => thread.key), ['general']);
+
+  // The least recently used conversations beyond the cap are dropped on a write.
+  const many = Array.from({ length: CHAT_THREADS_MAX_STORED + 5 }, (_, index) => about(String(index), 100 + index));
+  assert.equal((await save({ upsert: many.slice(0, CHAT_THREADS_MAX_STORED) })).statusCode, 200);
+  assert.equal((await save({ upsert: many.slice(CHAT_THREADS_MAX_STORED) })).statusCode, 200);
+  const kept = (await read()).threads.map(thread => thread.key);
+  assert.equal(kept.length, CHAT_THREADS_MAX_STORED);
+  assert.equal(kept[0], `problem:${CHAT_THREADS_MAX_STORED + 4}`);
+  // The general conversation and the five oldest problems made room.
+  assert.equal(kept.includes('general') || kept.includes('problem:4'), false);
+  assert.equal(kept.includes('problem:5'), true);
+});
+
+test('a profile opened by this build gains the conversation table without a schema version change', () => {
+  const db = new DatabaseSync(':memory:');
+  new CatalogStore(db, { skipBackup: true });
+  db.exec('DROP TABLE chat_threads');
+  const version = () => (db.prepare('SELECT version FROM schema_version').get() as { version: number }).version;
+  const before = version();
+  // Reopening is what an upgrade from a build without the table looks like.
+  new CatalogStore(db, { skipBackup: true });
+  assert.equal(version(), before);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'chat_threads'").get()!.n, 1);
 });

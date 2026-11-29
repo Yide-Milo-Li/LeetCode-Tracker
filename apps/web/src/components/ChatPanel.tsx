@@ -629,8 +629,8 @@ export function ChatPanel({
               );
             })}
             <p className="chat-history-note">{zh
-              ? '对话仅保存在本设备，不包含在备份和设备同步中。'
-              : 'Conversations stay on this device. Backups and device sync do not include them.'}</p>
+              ? '对话保存在本设备的数据库中，随本地备份保留；迁移文件和设备同步不包含对话。'
+              : 'Conversations are stored in this device\'s database and kept in its local backups. Migration files and device sync do not include them.'}</p>
           </div>
         )}
         {floating && <IconButton icon={floating.large ? Minimize2 : Maximize2} label={floating.large ? (zh ? '还原面板大小' : 'Restore panel size') : (zh ? '放大面板' : 'Enlarge panel')}

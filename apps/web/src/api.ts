@@ -7,6 +7,7 @@ import type { RecommendationFeedbackReason } from '../../../packages/contracts/s
 import type { AddProblemsToGoalLists, CreateGoalList, UpdateGoalList, EditGoalItem, GoalList, GoalListSummary, ProblemGoalMembership } from '../../../packages/contracts/src/goal-lists.ts';
 import type { AddFavorites, CatalogListProblem, FavoriteFolder, FavoriteLibrary, FavoriteMembership, RemoveFavorites, SaveFavorite } from '../../../packages/contracts/src/favorites.ts';
 import type { DesktopAgentStatus } from '../../../packages/contracts/src/desktop-agent.ts';
+import type { ChatThreadsResponse } from '../../../packages/contracts/src/chat-threads.ts';
 import type {
   CatalogProblem,
   CatalogQueryInput,
@@ -722,6 +723,20 @@ export const chatApi = {
   /** The settings default and the recipients available to the chat picker. */
   getChatStatus(): Promise<ChatStatus> {
     return request('/chat/status');
+  },
+
+  /** This device's stored conversations, most recently used first. */
+  getChatThreads(): Promise<ChatThreadsResponse> {
+    return request('/chat/threads');
+  },
+
+  /**
+   * Store and delete conversations together.
+   *
+   * @throws ApiError 400 `INVALID_INPUT` when a conversation is malformed or too large; nothing is stored then.
+   */
+  saveChatThreads(input: { upsert?: object[]; remove?: string[] }): Promise<{ ok: true }> {
+    return request('/chat/threads', { method: 'PUT', body: JSON.stringify(input) });
   },
 
   /**

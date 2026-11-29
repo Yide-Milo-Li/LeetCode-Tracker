@@ -1,10 +1,15 @@
 /**
  * Conversations of the AI chat, one per problem plus a general one.
  *
- * The problem is the index: there is nothing to name, file or search. Conversations live in this
- * browser's `localStorage` only; they are not part of the profile, backups or device sync. Old
- * and surplus conversations are dropped automatically so storage stays bounded.
+ * The problem is the index: there is nothing to name, file or search. Conversations are stored in
+ * the profile database through the local service, one row each, so SQLite backups include them.
+ * They belong to the device: migration files and device sync leave them out. Old and surplus
+ * conversations are dropped automatically.
+ *
+ * Earlier builds kept them in this browser's `localStorage`; {@link loadChatThreads} moves those over.
  */
+import { api } from '../api.ts';
+import { ApiError } from '../platform/index.ts';
 import { isDecided, type ChatChange } from './chat-changes.ts';
 import type { ChatModelSelection } from '../../../../packages/contracts/src/chat.ts';
 import { getSupportedReasoningEfforts } from '../../../../packages/contracts/src/llm-models.ts';
@@ -36,16 +41,26 @@ export const GENERAL_THREAD: ChatThreadRef = { key: 'general' };
 /** The conversation that belongs to a problem. */
 export const problemThread = (problem: ChatProblemRef): ChatThreadRef => ({ key: `problem:${problem.frontendId}`, problem });
 
-const STORAGE_KEY = 'leetcode_tracker_chat_threads_v1';
-/** Where the conversations are stored, for telling another tab's writes apart in a `storage` event. */
-export const CHAT_STORAGE_KEY = STORAGE_KEY;
+/** Conversations as `localStorage` held them before they moved to the database. */
+const LEGACY_THREADS_KEY = 'leetcode_tracker_chat_threads_v1';
 /** The single conversation kept before conversations were split by problem. */
 const LEGACY_STORAGE_KEY = 'leetcode_tracker_chat_v1';
+/** The conversation this browser showed last. */
+const CURRENT_KEY = 'leetcode_tracker_chat_current_v1';
+/**
+ * Written after this tab stored conversations. It holds no conversation data; its `storage`
+ * event tells other tabs to read the database again.
+ */
+export const CHAT_SAVED_KEY = 'leetcode_tracker_chat_saved_v1';
 /** Entries kept per conversation; older turns scroll out of a long one. */
 export const CHAT_STORED_ENTRIES = 80;
 export const MAX_THREADS = 50;
 /** A conversation not used for this long is dropped. */
 export const THREAD_IDLE_MS = 30 * 24 * 60 * 60 * 1000;
+/** Largest stored conversation, as JSON characters of its turns; below the service's own limit. */
+export const THREAD_STORED_CHARS = 1_800_000;
+/** Conversations sent in one request, as JSON characters; a larger conversation goes alone. */
+const SAVE_BATCH_CHARS = 1_500_000;
 /**
  * Largest undo stored with a conversation, as JSON characters. An undo of a note change holds
  * the whole earlier note; a longer one stays in memory and ends with the session.
@@ -112,16 +127,10 @@ export function pruneThreads(threads: Record<string, ChatThread>, now: number, k
   return Object.fromEntries(kept.map(thread => [thread.key, thread]));
 }
 
-/**
- * The conversations as stored, or `null` when nothing readable is stored.
- *
- * @throws When storage cannot be read or holds text that is not JSON.
- */
-function readStored(now: number): ChatState | null {
-  const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null') as { threads?: unknown; current?: unknown } | null;
-  if (!stored || typeof stored !== 'object') return null;
+/** Conversations read from stored form, by key; anything malformed is skipped. Not pruned. */
+export function readThreads(stored: unknown, now: number): Record<string, ChatThread> {
   const threads: Record<string, ChatThread> = {};
-  for (const raw of Array.isArray(stored.threads) ? stored.threads as Array<Partial<ChatThread>> : []) {
+  for (const raw of Array.isArray(stored) ? stored as Array<Partial<ChatThread>> : []) {
     const ref = readRef(raw);
     if (!ref) continue;
     const pick = raw.selection;
@@ -133,35 +142,71 @@ function readStored(now: number): ChatState | null {
       ...(valid ? { selection: { provider: pick.provider, model: pick.model, reasoningEffort: pick.reasoningEffort } } : {}),
     };
   }
-  return { threads: pruneThreads(threads, now), current: readRef(stored.current) ?? GENERAL_THREAD };
+  return threads;
 }
 
-/**
- * The conversations another tab may have stored, or `null` when there is nothing readable to
- * combine with; a write then stores this tab's conversations as they are.
- */
-export function readStoredThreads(now = Date.now()): Record<string, ChatThread> | null {
+/** What `localStorage` still holds from before the move, or `null` when there is nothing readable. */
+function readLegacy(now: number): { threads: Record<string, ChatThread>; current: ChatThreadRef | null } | null {
   try {
-    return readStored(now)?.threads ?? null;
+    const stored = JSON.parse(localStorage.getItem(LEGACY_THREADS_KEY) ?? 'null') as { threads?: unknown; current?: unknown } | null;
+    if (stored && typeof stored === 'object') return { threads: readThreads(stored.threads, now), current: readRef(stored.current) };
+    // Older still: the single conversation becomes the general one.
+    const single = readEntries(JSON.parse(localStorage.getItem(LEGACY_STORAGE_KEY) ?? '[]'));
+    return single.length ? { threads: { [GENERAL_THREAD.key]: { ...GENERAL_THREAD, entries: single, usedAt: now } }, current: null } : null;
   } catch {
     return null;
   }
 }
 
-/** Read the stored conversations; anything malformed is skipped, and nothing stored means a fresh start. */
-export function loadChatState(now = Date.now()): ChatState {
+/** The conversation this browser showed last; the general one when nothing readable is stored. */
+export function loadCurrentThread(): ChatThreadRef {
   try {
-    const stored = readStored(now);
-    if (stored) return stored;
-    // First run after the split: the old single conversation becomes the general one.
-    const legacy = readEntries(JSON.parse(localStorage.getItem(LEGACY_STORAGE_KEY) ?? '[]'));
-    return {
-      threads: legacy.length ? { [GENERAL_THREAD.key]: { ...GENERAL_THREAD, entries: legacy, usedAt: now } } : {},
-      current: GENERAL_THREAD,
-    };
+    return readRef(JSON.parse(localStorage.getItem(CURRENT_KEY) ?? 'null')) ?? readLegacy(Date.now())?.current ?? GENERAL_THREAD;
   } catch {
-    return { threads: {}, current: GENERAL_THREAD };
+    return GENERAL_THREAD;
   }
+}
+
+/** Remember the conversation shown. A refusal by the browser is left alone. */
+export function saveCurrentThread(current: ChatThreadRef): void {
+  try { localStorage.setItem(CURRENT_KEY, JSON.stringify(current)); } catch { /* The choice still holds for this session. */ }
+}
+
+/**
+ * The stored conversations, pruned. Rows that pruning drops are deleted from the database.
+ *
+ * @throws ApiError when the local service refuses or cannot be reached.
+ */
+export async function fetchChatThreads(now = Date.now()): Promise<Record<string, ChatThread>> {
+  const stored = readThreads((await api.getChatThreads()).threads, now);
+  const kept = pruneThreads(stored, now);
+  const expired = Object.keys(stored).filter(key => !kept[key]);
+  if (expired.length) void api.saveChatThreads({ remove: expired }).catch(() => { /* Tried again on the next start. */ });
+  return kept;
+}
+
+/**
+ * The conversations to start with. Conversations still in `localStorage` from before the move are
+ * written to the database and removed from `localStorage` once that write succeeded; a
+ * conversation the database already has wins over its `localStorage` copy.
+ *
+ * Never rejects: when the service cannot be reached, the result holds what `localStorage` has,
+ * which may be nothing, and the move is tried again on the next start.
+ */
+export async function loadChatThreads(now = Date.now()): Promise<Record<string, ChatThread>> {
+  let stored: Record<string, ChatThread> | null = null;
+  try { stored = await fetchChatThreads(now); } catch { /* Start from what the browser has. */ }
+  const legacy = readLegacy(now);
+  if (!legacy) return stored ?? {};
+  const moved = Object.values(pruneThreads(legacy.threads, now)).filter(thread => !stored?.[thread.key]);
+  if (stored) {
+    try {
+      for (const batch of saveBatches(moved.map(storedThread), [])) await api.saveChatThreads(batch);
+      localStorage.removeItem(LEGACY_THREADS_KEY);
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+    } catch { /* Both copies stay; the move is tried again on the next start. */ }
+  }
+  return pruneThreads({ ...Object.fromEntries(moved.map(thread => [thread.key, thread])), ...stored }, now);
 }
 
 /**
@@ -183,8 +228,15 @@ function storedEntry({ reading: _reading, ...entry }: ChatEntry): ChatEntry {
   };
 }
 
-/** A conversation as it is stored. */
-const storedThread = (thread: ChatThread): ChatThread => ({ ...thread, entries: thread.entries.slice(-CHAT_STORED_ENTRIES).map(storedEntry) });
+/**
+ * A conversation as it is stored: its latest turns, fewer when they exceed
+ * {@link THREAD_STORED_CHARS}. The newest two turns are kept whatever their size.
+ */
+export function storedThread(thread: ChatThread): ChatThread {
+  let entries = thread.entries.slice(-CHAT_STORED_ENTRIES).map(storedEntry);
+  while (entries.length > 2 && JSON.stringify(entries).length > THREAD_STORED_CHARS) entries = entries.slice(Math.ceil(entries.length / 4));
+  return { ...thread, entries };
+}
 
 /** Stored form of a conversation as text, kept per object: an unchanged conversation keeps its object. */
 const storedText = new WeakMap<ChatThread, string>();
@@ -198,7 +250,8 @@ function storedForm(thread: ChatThread): string {
 }
 
 /**
- * Combine this tab's conversations with the ones another tab stored, conversation by conversation.
+ * Combine this tab's conversations with the stored ones, which another tab may have written,
+ * conversation by conversation.
  *
  * `base` is what this tab last stored or adopted. A conversation this tab changed or deleted since
  * keeps its version here; any other takes the stored one, which another tab may have changed,
@@ -225,26 +278,78 @@ export function mergeChatThreads(
   return adopted ? merged : mine;
 }
 
-/**
- * Store the conversations. When the browser refuses for lack of space, the least recently used
- * half is given up and the write is tried once more; storage is a convenience, so a second
- * failure is left alone.
- *
- * @param base What this tab last stored or adopted. When given, conversations this tab did not
- * change since are taken from storage, so a write never undoes what another tab stored there.
- */
-export function saveChatState(state: ChatState, base?: Record<string, ChatThread>): void {
-  const write = (threads: ChatThread[]) => localStorage.setItem(STORAGE_KEY, JSON.stringify({
-    threads: threads.map(storedThread),
-    current: state.current,
-  }));
-  const theirs = base ? readStoredThreads() : null;
-  const merged = base && theirs ? mergeChatThreads(base, state.threads, theirs) : state.threads;
-  const threads = Object.values(merged).sort((a, b) => b.usedAt - a.usedAt);
-  try {
-    write(threads);
-    localStorage.removeItem(LEGACY_STORAGE_KEY);
-  } catch {
-    try { write(threads.slice(0, Math.ceil(threads.length / 2))); } catch { /* The conversations still work for this session. */ }
+export interface ChatThreadChange {
+  /** Conversations in stored form. */
+  upsert: ChatThread[];
+  remove: string[];
+}
+
+/** What storing `threads` changes relative to `base`, which is what the database holds as far as this tab knows. */
+export function changedThreads(base: Record<string, ChatThread>, threads: Record<string, ChatThread>): ChatThreadChange {
+  const change: ChatThreadChange = { upsert: [], remove: [] };
+  for (const key of new Set([...Object.keys(base), ...Object.keys(threads)])) {
+    const next = threads[key];
+    if (next === base[key]) continue;
+    if (!next) change.remove.push(key);
+    else if (!base[key] || storedForm(next) !== storedForm(base[key])) change.upsert.push(storedThread(next));
   }
+  return change;
+}
+
+/** Split a change into requests of bounded size. Deletions travel with the first one. */
+function* saveBatches(upsert: ChatThread[], remove: string[]): Generator<ChatThreadChange> {
+  let batch: ChatThread[] = [];
+  let size = 0;
+  let first = true;
+  for (const thread of upsert) {
+    const chars = JSON.stringify(thread).length;
+    if (batch.length && size + chars > SAVE_BATCH_CHARS) {
+      yield { upsert: batch, remove: first ? remove : [] };
+      first = false;
+      batch = [];
+      size = 0;
+    }
+    batch.push(thread);
+    size += chars;
+  }
+  if (batch.length || (first && remove.length)) yield { upsert: batch, remove: first ? remove : [] };
+}
+
+/**
+ * Writes conversation changes to the database, one request after another in the order given.
+ *
+ * A change the service could not take is kept and sent with the next one, unless a later change
+ * to the same conversation replaced it. A change the service refuses as invalid is given up: the
+ * same data would be refused again.
+ */
+export function createChatThreadWriter(): { write(change: ChatThreadChange): Promise<void> } {
+  const upserts = new Map<string, ChatThread>();
+  const removes = new Set<string>();
+  let queue: Promise<void> = Promise.resolve();
+
+  async function flush(): Promise<void> {
+    if (!upserts.size && !removes.size) return;
+    const upsert = [...upserts.values()];
+    const remove = [...removes];
+    upserts.clear();
+    removes.clear();
+    try {
+      for (const batch of saveBatches(upsert, remove)) await api.saveChatThreads(batch);
+      // Other tabs learn that the stored conversations changed.
+      try { localStorage.setItem(CHAT_SAVED_KEY, String(Date.now())); } catch { /* They catch up on their next start. */ }
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 400) return;
+      for (const thread of upsert) if (!upserts.has(thread.key) && !removes.has(thread.key)) upserts.set(thread.key, thread);
+      for (const key of remove) if (!upserts.has(key)) removes.add(key);
+    }
+  }
+
+  return {
+    write(change) {
+      for (const thread of change.upsert) { upserts.set(thread.key, thread); removes.delete(thread.key); }
+      for (const key of change.remove) { removes.add(key); upserts.delete(key); }
+      queue = queue.then(flush);
+      return queue;
+    },
+  };
 }

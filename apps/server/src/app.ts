@@ -170,6 +170,8 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
         // A chat answer usually only reads. Changes it saves with full access report themselves
         // through the chat service's `onLocalWrite`.
         request.routeOptions.url === '/api/v1/chat/stream' ||
+        // Conversations stay on this device and are not part of a snapshot.
+        request.routeOptions.url === '/api/v1/chat/threads' ||
         request.routeOptions.url === '/api/v1/goal-lists/memberships/lookup') return;
     deviceSync.observeLocalWrite();
   });

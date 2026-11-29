@@ -1,10 +1,12 @@
 /**
  * Conversation state for the in-app AI chat.
  *
- * The server keeps no history, so this hook owns the turns and selects context for each
- * question. There is one conversation per problem plus a general one (see `chat-threads.ts`);
- * the hook shows one of them at a time, and an answer keeps streaming into its own conversation
- * while another one is shown.
+ * The model sees no history of its own, so this hook owns the turns and selects context for each
+ * question. There is one conversation per problem plus a general one; the hook shows one of them
+ * at a time, and an answer keeps streaming into its own conversation while another one is shown.
+ *
+ * Conversations are read from the profile database once at start and written back as they change
+ * (see `chat-threads.ts`).
  *
  * An answer may carry proposals for the user to confirm or changes already saved with full access.
  */
@@ -18,7 +20,8 @@ import { requestTurns } from './chat-history.ts';
 import { getChatDataAccess, getChatWritePermission } from './chat-settings.ts';
 import { streamChat } from './chat-stream.ts';
 import {
-  CHAT_STORAGE_KEY, loadChatState, mergeChatThreads, pruneThreads, readStoredThreads, saveChatState, type ChatState, type ChatThread, type ChatThreadRef,
+  CHAT_SAVED_KEY, changedThreads, createChatThreadWriter, fetchChatThreads, loadChatThreads, loadCurrentThread, mergeChatThreads, pruneThreads,
+  saveCurrentThread, type ChatState, type ChatThread, type ChatThreadRef,
 } from './chat-threads.ts';
 
 export interface ChatEntry {
@@ -175,7 +178,12 @@ export interface ChatOptions {
 const NO_ENTRIES: ChatEntry[] = [];
 
 export function useChat(lang: Language, options: ChatOptions = {}): ChatController {
-  const [state, setState] = useState<ChatSession>(() => ({ ...loadChatState(), drafts: {}, cleared: null }));
+  const [state, setState] = useState<ChatSession>(() => ({ threads: {}, current: loadCurrentThread(), drafts: {}, cleared: null }));
+  /** The stored conversations have arrived. Until then nothing is asked or stored. */
+  const [ready, setReady] = useState(false);
+  const readyRef = useRef(false);
+  /** Questions and model choices made before the stored conversations arrived, in order. */
+  const deferred = useRef<Array<() => void>>([]);
   const onDataChanged = useRef(options.onDataChanged);
   onDataChanged.current = options.onDataChanged;
   const stateRef = useRef(state);
@@ -191,15 +199,35 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
   pageRef.current = options.page;
 
   /**
-   * The state as this tab last stored or adopted it. Another tab may have stored since; only what
-   * changed here relative to this is written over its version (see `mergeChatThreads`).
+   * The conversations as this tab last stored or adopted them. Another tab may have stored since;
+   * only what changed here relative to this is written (see `changedThreads`).
    */
-  const synced = useRef<{ threads: ChatState['threads']; current: ChatThreadRef | null }>({ threads: state.threads, current: null });
+  const synced = useRef<ChatState['threads']>(state.threads);
+  const writer = useRef<ReturnType<typeof createChatThreadWriter>>(null);
+  writer.current ??= createChatThreadWriter();
   // Deletions and their undos must survive a reload even while another conversation is streaming.
   const historyEdits = useRef(new Set<string>());
   const { threads: savedThreads, current: savedCurrent } = state;
   useEffect(() => {
-    const base = synced.current.threads;
+    let cancelled = false;
+    void loadChatThreads().then(threads => {
+      if (cancelled) return;
+      synced.current = threads;
+      setState(current => ({ ...current, threads }));
+      setReady(true);
+    });
+    return () => { cancelled = true; };
+  }, []);
+  useEffect(() => {
+    if (!ready) return;
+    // The state now holds the stored conversations, so a question continues its history.
+    readyRef.current = true;
+    deferred.current.splice(0).forEach(run => run());
+  }, [ready]);
+  useEffect(() => saveCurrentThread(savedCurrent), [savedCurrent]);
+  useEffect(() => {
+    if (!ready) return;
+    const base = synced.current;
     let threads = savedThreads;
     if (busyKeys.size > 0) {
       if (!historyEdits.current.size) return;
@@ -214,22 +242,39 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
       }
     }
     historyEdits.current.clear();
-    if (threads === base && savedCurrent === synced.current.current) return;
-    saveChatState({ threads, current: savedCurrent }, base);
-    synced.current = { threads, current: savedCurrent };
-  }, [savedThreads, savedCurrent, busyKeys]);
+    if (threads === base) return;
+    void writer.current!.write(changedThreads(base, threads));
+    synced.current = threads;
+  }, [savedThreads, busyKeys, ready]);
   // Conversations another tab stored appear here too, except where this tab has its own changes.
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
-      const theirs = event.key === CHAT_STORAGE_KEY ? readStoredThreads() : null;
-      if (!theirs) return;
-      const base = synced.current.threads;
-      setState(current => {
-        const threads = mergeChatThreads(base, current.threads, theirs);
-        if (threads === current.threads) return current;
-        const cleared = current.cleared;
-        return { ...current, threads, cleared: cleared && threads[cleared.ref.key] ? null : cleared };
-      });
+      if (event.key !== CHAT_SAVED_KEY || !readyRef.current) return;
+      void fetchChatThreads().then(theirs => {
+        const base = synced.current;
+        const mine = stateRef.current.threads;
+        const merged = mergeChatThreads(base, mine, theirs);
+        if (merged === mine) return;
+        const adopted = [...new Set([...Object.keys(mine), ...Object.keys(merged)])].filter(key => merged[key] !== mine[key]);
+        // Adopted conversations are already stored, so they are not written back.
+        const nextBase = { ...base };
+        for (const key of adopted) {
+          if (merged[key]) nextBase[key] = merged[key];
+          else delete nextBase[key];
+        }
+        synced.current = nextBase;
+        setState(current => {
+          const threads = { ...current.threads };
+          for (const key of adopted) {
+            // A conversation changed here in the meantime keeps this tab's version.
+            if (current.threads[key] !== mine[key]) continue;
+            if (merged[key]) threads[key] = merged[key];
+            else delete threads[key];
+          }
+          const cleared = current.cleared;
+          return { ...current, threads, cleared: cleared && threads[cleared.ref.key] ? null : cleared };
+        });
+      }, () => { /* The stored conversations are read again on the next change or start. */ });
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -358,7 +403,12 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     return { ...current, threads, current: next };
   }), []);
 
-  const send = useCallback((text: string, { hint, preset, thread, ...recipient }: ChatSendOptions = {}) => {
+  const send = useCallback((text: string, options: ChatSendOptions = {}) => {
+    if (!readyRef.current) {
+      deferred.current.push(() => sendRef.current(text, options));
+      return;
+    }
+    const { hint, preset, thread, ...recipient } = options;
     const content = text.trim();
     const { current, threads } = stateRef.current;
     const target = thread ?? current;
@@ -371,6 +421,8 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     };
     run(ref, [...(stored?.entries ?? []), question], recipient);
   }, [run]);
+  const sendRef = useRef(send);
+  sendRef.current = send;
 
   const retry = useCallback((recipient: ChatRecipient = {}) => {
     const { current, threads } = stateRef.current;
@@ -392,6 +444,10 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
   const entriesOf = useCallback((key: string) => stateRef.current.threads[key]?.entries ?? NO_ENTRIES, []);
   const selectionOf = useCallback((key: string) => stateRef.current.threads[key]?.selection, []);
   const setSelection = useCallback((selection: ChatModelSelection) => {
+    if (!readyRef.current) {
+      deferred.current.push(() => setSelectionRef.current(selection));
+      return;
+    }
     const ref = stateRef.current.current;
     historyEdits.current.add(ref.key);
     setState(current => {
@@ -402,6 +458,9 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
       }, now, new Set([...controllers.current.keys(), ref.key])) };
     });
   }, []);
+
+  const setSelectionRef = useRef(setSelection);
+  setSelectionRef.current = setSelection;
 
   const stop = useCallback(() => controllers.current.get(stateRef.current.current.key)?.abort(), []);
 
@@ -492,14 +551,13 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     const now = Date.now();
     if (!snapshot || now >= snapshot.expiresAt) return;
     const { key } = snapshot.ref;
-    // Another tab can start this conversation again before its storage event arrives.
-    const restarted = !synced.current.threads[key] && readStoredThreads()?.[key];
-    if (!restarted) historyEdits.current.add(key);
+    historyEdits.current.add(key);
     const keep = new Set([...controllers.current.keys(), key]);
     setState(current => {
       const cleared = current.cleared;
       if (!cleared || cleared.ref !== snapshot.ref) return current;
-      if (restarted || current.threads[key]) return { ...current, cleared: null };
+      // Another tab started this conversation again; its version stays.
+      if (current.threads[key]) return { ...current, cleared: null };
       const threads = cleared.thread ? pruneThreads({ ...current.threads, [key]: cleared.thread }, now, keep) : current.threads;
       const draft = current.drafts[key] || cleared.draft;
       return { ...current, threads, drafts: { ...current.drafts, [key]: draft }, cleared: null };

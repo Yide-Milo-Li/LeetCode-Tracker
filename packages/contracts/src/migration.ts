@@ -171,6 +171,13 @@ export const migrationRows = {
 /** Fixed insert order satisfies foreign keys; reverse order is used for deletion. */
 export const MIGRATION_TABLES = Object.keys(migrationRows) as Array<keyof typeof migrationRows>;
 
+/**
+ * Tables that belong to the device and never travel: bundles and device sync neither export nor
+ * replace them, and they stay out of the sync content hash. Every table is either here or in
+ * {@link MIGRATION_TABLES}.
+ */
+export const DEVICE_LOCAL_TABLES = ['chat_threads'] as const;
+
 export const practiceRecordV2Row = migrationRows.practice_records.omit({ outcome: true }).strict();
 
 export const snapshotBundleV2Schema = z.object({

@@ -75,6 +75,7 @@ export {
 } from './schema.ts';
 import { CURRENT_SCHEMA_VERSION, inspectCatalogSchema } from './schema.ts';
 import { ensureActivityIndexes, initOrMigrateSchema } from './migrations.ts';
+import { ensureChatThreadsSchema } from './chat-threads-store.ts';
 
 // Catalog import exports
 export {
@@ -163,6 +164,7 @@ export class CatalogStore {
     registerNotesFunctions(db);
     const preinspected = openingContext?.db === db ? openingContext.version : undefined;
     initOrMigrateSchema(this.db, this.options.validateVersion, preinspected);
+    ensureChatThreadsSchema(db);
     this.planning = new PlanningStore(db, this);
   }
 
