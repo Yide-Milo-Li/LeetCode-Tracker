@@ -39,22 +39,41 @@ describe('embedded LeetCode practice', () => {
     await browser.waitUntil(async () => (await browser.execute(() => window.__TAURI_INTERNALS__?.invoke('get_desktop_status')))?.state === 'ready');
     await browser.execute(async (problems) => {
       const core = window.__TAURI_INTERNALS__;
-      async function post(path, data) {
-        const result = await core.invoke('api_request', { method: 'POST', path: '/api/v1' + path,
-          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
-        if (result.status !== 200) throw new Error('Could not prepare test catalog: ' + result.status);
+      async function request(method, path, data) {
+        const result = await core.invoke('api_request', { method, path: '/api/v1' + path,
+          headers: { 'Content-Type': 'application/json' }, body: data === undefined ? null : JSON.stringify(data) });
+        if (result.status !== 200) throw new Error(`Could not prepare test catalog: ${method} ${path} returned ${result.status}`);
         return JSON.parse(result.body);
       }
-      const preview = await post('/imports/preview', { content: problems.map(problem => JSON.stringify(problem)).join('\n') });
-      await post('/imports', { previewId: preview.previewId });
+      const preview = await request('POST', '/imports/preview', { content: problems.map(problem => JSON.stringify(problem)).join('\n') });
+      await request('POST', '/imports', { previewId: preview.previewId });
+      for (const expected of problems) {
+        const { problem } = await request('GET', `/catalog/problems/${expected.id}`);
+        if (problem?.url !== expected.url) throw new Error(`Catalog fixture ${expected.id} has URL ${problem?.url}`);
+      }
     }, problems);
-    // The native API import does not refresh the catalog already loaded by the renderer.
+    // Reload the renderer's stale catalog. The embedded driver returns before reload completes,
+    // so set the route on the old document and wait for the new one to render that route.
+    const previousDocument = await browser.execute(() => {
+      history.replaceState(history.state, '', '#problems');
+      return performance.timeOrigin;
+    });
     await browser.refresh();
-    await browser.execute(() => { location.hash = '#problems'; });
-    await browser.waitUntil(() => browser.execute(
-      (problem) => document.querySelector(`a[data-practice-id="${problem.id}"]`)?.href === problem.url,
-      problems[0],
-    ), { timeoutMsg: 'The local practice fixture is missing from the catalog' });
+    let catalog;
+    await browser.waitUntil(async () => {
+      catalog = await browser.execute((problem, before) => {
+        const view = document.querySelector('#view-problems');
+        return {
+          reloaded: performance.timeOrigin !== before,
+          route: location.hash,
+          link: view?.querySelector(`a[data-practice-id="${problem.id}"]`)?.href ?? null,
+          alerts: [...(view?.querySelectorAll('[role="alert"]') ?? [])].map(alert => alert.textContent),
+        };
+      }, problems[0], previousDocument);
+      return catalog?.reloaded && catalog.link === problems[0].url;
+    }, { timeoutMsg: 'The refreshed Problems view did not render the local practice fixture' }).catch(error => {
+      throw new Error(`${error.message}. Last catalog state: ${JSON.stringify(catalog)}`, { cause: error });
+    });
     const widths = [1280, 1600];
     // The embedded driver's window lookup only supports single-webview windows, and once a native
     // child has opened and closed it no longer reaches the renderer. Run every width in one script
