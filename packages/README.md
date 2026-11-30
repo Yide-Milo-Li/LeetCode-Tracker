@@ -2,8 +2,8 @@
 
 Users supply JSON Lines (`.jsonl`) through the local workbench. The repository distributes contracts and storage code, not a problem dataset; storage performs no network requests.
 
-- `application`: Transport-neutral catalog, practice, planning, goal list, favorite, note, dashboard, export, bundle and settings operations over an opened store. The Fastify and MCP adapters share these operations. The desktop sidecar serializes forwarded MCP writes with its own writes. See the [application boundaries](../docs/application-boundaries.md).
-- `contracts`: Zod catalog, practice, snapshot, planning, dashboard and preference contracts, including nullable duration and optional practice operation IDs.
+- `application`: Transport-neutral catalog, practice, planning, goal list, favorite, note, dashboard, export, bundle, settings and chat conversation operations over an opened store. The Fastify and MCP adapters share these operations. The desktop sidecar serializes forwarded MCP writes with its own writes. See the [application boundaries](../docs/application-boundaries.md).
+- `contracts`: Zod catalog, practice, snapshot, planning, dashboard, preference and chat contracts, including nullable duration and optional practice operation IDs.
 - `database`: SQLite v12 storage, schema inspection, atomic imports/practices, durable replay fingerprints, revision conflicts, snapshots and offline recovery.
 - `domain`: Pure quota, review, completion-evidence, timezone-aware activity and statistics rules. The client reuses evidence ordering for acknowledged writes while awaiting authoritative plan refresh.
 - `markdown`: CommonMark/GFM parsing, safe local formatting verification, and reference decoding.

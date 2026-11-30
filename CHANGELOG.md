@@ -2,6 +2,9 @@
 
 ## [1.6.0]
 
+- Add an AI chat with one conversation per problem, graded hints, attempt reviews, tracker lookups, and practice, note, favorite and goal-list changes that are confirmed or applied automatically and can be undone. Choose the provider and model per conversation.
+- Open `leetcode.com` problems in an embedded practice view in the desktop app, with a resizable chat and note panel that follows navigation inside LeetCode.
+- Add Sign in with ChatGPT for the OpenAI provider, with device-local sign-in state and account model lists. Restrict Gemini to `models/gemini-4-hydrogen`.
 - Store AI chat conversations in the profile database, so local backups include them. Existing browser-stored conversations move on first start. Migration files and device sync still leave conversations out. Undo of an AI change survives a restart.
 - Keep section replacements reviewable under automatic saving, undo AI-created practice records all at once, report automatic saves to device sync and bound each answer's lookups.
 - Close finished sign-in popups and reload the problem signed in. Open off-site links in the browser, recognize contest problems and load macOS bot checks inside the page. Reopening a problem no longer leaves the toolbar stuck.

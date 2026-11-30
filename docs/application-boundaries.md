@@ -76,3 +76,5 @@ Existing contracts validate inputs inside each application method. Outputs are i
 | `PATCH /api/v1/settings` | `settings.update` | body; no params | Settings writes and injected provider refresh | server-settings-ai; server-settings-llm |
 | `POST /api/v1/settings/test-llm` | `settings.test` | body; no params | Settings writes and injected provider refresh | server-settings-ai; server-settings-llm |
 | `POST /api/v1/settings/test-gemini` | `settings.testGemini` | body; no params | Settings writes and injected provider refresh | server-settings-ai; server-settings-llm |
+| `GET /api/v1/chat/threads` | `chatThreads.list` | none; no params | Device-local chat conversation reads | chat; web-chat |
+| `PUT /api/v1/chat/threads` | `chatThreads.save` | body; no params | Locked upsert and delete of device-local conversations, excluded from bundles and sync | chat; web-chat |

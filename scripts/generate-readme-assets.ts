@@ -18,6 +18,7 @@ import * as fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { CatalogStore } from '../packages/database/src/store.ts';
 import { saveGoalList } from '../packages/database/src/goal-lists.ts';
+import { writeChatThreads } from '../packages/database/src/chat-threads-store.ts';
 import { FAVORITE_FOLDER_PREFIX, FAVORITE_PROBLEM_PREFIX } from '../packages/database/src/favorites.ts';
 import { buildApp } from '../apps/server/src/app.ts';
 import { createSocialCatalog, socialPracticeIds } from './social-catalog.ts';
@@ -521,6 +522,63 @@ $$dp[i] = \\min(dp[i], dp[i - c] + 1) \\quad \\forall c \\in \\text{coins}, i \\
     if (btn) btn.click();
   })()`);
 
+  // 9. AI chat with a seeded problem conversation. The placeholder key only marks the provider as
+  // configured so the composer is enabled; the capture never sends a question, so no provider is called.
+  // Save through the API so the running service reconfigures its provider, as a Settings save does.
+  const settingsResponse = await fetch(`http://${host}:${port}/api/v1/settings`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ llmProvider: 'deepseek', deepseekApiKey: 'synthetic-readme-capture-key' }),
+  });
+  if (!settingsResponse.ok) throw new Error(`Placeholder provider setup failed: ${settingsResponse.status}`);
+  const chatProblem = { frontendId: '322', title: `Synthetic graph-theory exercise 322` };
+  const chatStart = now - 20 * 60000;
+  writeChatThreads(db, [{
+    key: `problem:${chatProblem.frontendId}`,
+    problem: chatProblem,
+    usedAt: chatStart + 6 * 60000,
+    entries: [
+      {
+        id: 'readme-chat-1', role: 'user', state: 'done', hint: { frontendId: '322', level: 1 },
+        content: zh ? '请给 #322 一个提示，先不要给出完整解法。' : 'Give me a hint for #322 without the full solution.',
+      },
+      {
+        id: 'readme-chat-2', role: 'assistant', state: 'done',
+        context: { problem: { frontendId: '322', title: chatProblem.title }, recentAttemptCount: 3, savedNote: 'full' },
+        tools: ['tracker_list_practices'],
+        content: zh
+          ? '你最近 3 次尝试都卡在初始化上。先想清楚：\n\n1. `dp[i]` 表示凑出金额 `i` 的**最少**硬币数。\n2. 不可达的金额应该用什么值表示，才不会被 `min` 误选？\n\n想好后再要下一个提示。'
+          : 'Your last 3 attempts stalled on initialization. Before coding, decide:\n\n1. `dp[i]` is the **minimum** number of coins that make amount `i`.\n2. Which value marks an unreachable amount so that `min` never picks it?\n\nAsk for the next hint once you have an answer.',
+      },
+      {
+        id: 'readme-chat-3', role: 'user', state: 'done',
+        content: zh ? '用 amount + 1 做哨兵就过了，24 分钟独立完成，帮我记一下。' : 'Using amount + 1 as the sentinel worked. Solved it on my own in 24 minutes, please log it.',
+      },
+      {
+        id: 'readme-chat-4', role: 'assistant', state: 'done',
+        context: { problem: { frontendId: '322', title: chatProblem.title }, recentAttemptCount: 3, savedNote: 'full' },
+        content: zh ? '做得好。确认下面的记录后才会保存：' : 'Nice work. The record below is saved only after you confirm it:',
+        changes: [{
+          id: 'readme-chat-change-1', name: 'tracker_create_practices', state: 'pending',
+          args: { records: [{ questionFrontendId: '322', completed: true, outcome: 'independent', durationMinutes: 24 }] },
+          labels: { problems: { '322': chatProblem.title }, folders: {}, lists: {} },
+        }],
+      },
+    ],
+  }], []);
+  // The query string forces a new document, so the app reads the seeded conversation and the
+  // provider status; then the conversation opens from the goal-list row the way a learner would.
+  await capture('?chat#today', '09-ai-chat.png', 'AI Chat with a Problem Conversation', 1800, `(async () => {
+    const label = ${JSON.stringify(zh ? '问 AI：#322' : 'Ask AI about #322')};
+    const button = document.querySelector('[aria-label="' + label + '"]');
+    if (!button) throw new Error('Ask AI button for #322 not found');
+    button.click();
+    await new Promise((r) => setTimeout(r, 600));
+    // The enlarged panel shows the whole conversation, including the hint and the proposed record.
+    document.querySelector(${JSON.stringify(zh ? '[aria-label="放大面板"]' : '[aria-label="Enlarge panel"]')})?.click();
+    await new Promise((r) => setTimeout(r, 400));
+  })()`);
+
   // Exercise the newly delivered focus control after capturing the normal workspace.
   await cdp.send('Page.navigate', { url: `http://${host}:${port}/#notes` });
   await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -532,7 +590,7 @@ $$dp[i] = \\min(dp[i], dp[i - c] + 1) \\quad \\forall c \\in \\text{coins}, i \\
   await new Promise((resolve) => setTimeout(resolve, 250));
   const normal = await cdp.send('Runtime.evaluate', { expression: `document.querySelector('.notes-master-pane').style.display !== 'none'`, returnByValue: true });
   if (!normal.result.value) throw new Error('Notes focus shortcut did not restore the master list');
-  const report = { viewport: '1440x900 at 2x', theme, language, source: 'isolated synthetic catalog', screenshots: 8, identity: await verifyPage(), interactions: ['catalog import navigation', 'Notes focus button', 'Notes focus keyboard restore'], errors: cdp.errors };
+  const report = { viewport: '1440x900 at 2x', theme, language, source: 'isolated synthetic catalog', screenshots: 9, identity: await verifyPage(), interactions: ['catalog import navigation', 'Notes focus button', 'Notes focus keyboard restore'], errors: cdp.errors };
   fs.writeFileSync(path.join(tempDir, 'capture-report.json'), JSON.stringify(report, null, 2));
   if (cdp.errors.length) throw new Error(`Browser errors: ${JSON.stringify(cdp.errors)}`);
   console.log('  [5/5] Cleaning up processes and temporary files...');

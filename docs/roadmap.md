@@ -50,21 +50,19 @@ Release 1.6.0 stores AI chat history in the profile database, keeps chat changes
 - Local Add one, strict integer review quotas, confirmed Today item removal, and difficulty-count short-circuit filling.
 - Updated Today, Problems, Statistics, and Notes workspaces; Statistics is the default Progress tab. Notes adds unsaved-change protection, formatting, split preview, and focus mode.
 - Public Apple Silicon macOS packages, native migration CI, practice timer, and local and AI-assisted note formatting.
+- Device sync through a folder or Google Drive, the bundled MCP server and LCT skill, and signed in-app updates (1.4.0).
+- Ordered goal lists, favorite folders, and shared practice completion on Today (1.5.0 and 1.5.1).
+- AI chat with tracker lookups and confirmable changes, the embedded leetcode.com practice view, and Sign in with ChatGPT (1.6.0).
 
 ## Future Community Directions
 
-- **Timed Practice Mode & Live Stopwatch**:
-  - Floating/pinned real-time practice stopwatch with keyboard shortcuts (e.g., pause/resume).
-  - Automated elapsed duration recording upon marking problems complete, eliminating manual time estimates.
-  - Distraction-free full-screen Zen mode that temporarily hides sidebar navigation and peripheral stats, keeping only the problem link, timer, and solution scratchpad.
 - **Additional note formatting options**:
   - Automatically standardizes structure (Approach, Complexity Analysis, Clean Implementation, Traps & Edge Cases), formats multi-language code snippets, extracts LaTeX complexity notation, and polishes notes without altering original reasoning.
 - **Spaced Repetition: Mastery Rating & 7-Day Review Forecast**:
   - Post-solve 4-tier self-evaluation (`Easy` / `Good` / `Hard` / `Again`) inspired by scientific spaced repetition mechanisms (Anki/SuperMemo), dynamically recalibrating subsequent review intervals.
   - 7-day review workload forecast chart on the Today and Progress dashboards, helping users anticipate review pressure and prevent review pileups.
-- **Curated Problem Playlists & Study Roadmaps**:
-  - Local import and management of curated problem collections (e.g., Blind 75, NeetCode 150, Top Interview 100).
-  - Playlist milestone completion cards on the dashboard, with strategy options to prioritize recommendations from target playlists.
+- **Goal-list milestones**:
+  - Milestone completion cards on the dashboard for user-built goal lists, with strategy options to prioritize recommendations from a target list.
 - **Algorithm Pattern & Technique Taxonomy**:
   - Granular problem tagging by algorithm design patterns (e.g., two pointers, sliding window, monotonic stack, prefix sum + hash map, binary search boundaries, interval DP, topological sort).
   - Aggregated pattern mastery analytics on the dashboard to pinpoint and drill down into specific technique weaknesses.

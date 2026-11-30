@@ -45,7 +45,7 @@ The historical published 1.0.0 Windows host can fail before readiness because Ta
    - **Fresh setup**: Follow the three-step setup guide on **Today**, or open **Problems → Import problems** and **Today → Study schedule** anytime.
    - **Migrating between devices**: On the source device, go to **Settings → Data → Export migration file** to save a Snapshot Bundle v5 `.json` file. Copy it to the new device, open **Settings → Data → Import migration file**, inspect the `Complete migration` preview counts, and confirm replacement. Re-enter any AI provider keys afterward (keys are excluded from bundles by design).
 5. **macOS Keyboard & Source-Mode Convenience**:
-   - In the Notes workspace, save uses `⌘S` and focus mode uses `⌘\` (matching standard macOS menu shortcuts alongside `1`/`2`/`3`/`4`, `/`, `n`, `?`, and `Esc`).
+   - In the Notes workspace, save uses `⌘S` and focus mode uses `⌘\` (matching standard macOS menu shortcuts alongside `1`–`5`, `/`, `n`, `?`, `⌘J` for AI chat, and `Esc`).
    - If you run from a source checkout instead of the `.dmg`, use `npm run desktop:mac` (or `./scripts/start-desktop.sh` / `npm run desktop`) to automatically check port `3000`, build missing web assets, launch Fastify, and open your default browser.
 
 ### 1.3 Windows & macOS Behavior Alignment
@@ -124,9 +124,9 @@ To prevent orphan background processes:
 ### 2.3 Cryptographic Session Authentication
 - On each launch, the host generates a high-entropy 256-bit random session secret.
 - The secret is passed to the sidecar exclusively via a private stdin handshake stream.
-- All `/api/v1/*` routes strictly require the `x-desktop-session-token` header, returning HTTP 401 `UNAUTHORIZED_SESSION` for unauthorized requests.
+- All `/api/v1/*` routes strictly require the `x-desktop-session-token` header, returning HTTP 401 `UNAUTHORIZED_SESSION` for unauthorized requests. The exceptions are the two OAuth browser callbacks (Google Drive and `/auth/callback` for Sign in with ChatGPT), which accept only a single-use state, and the desktop-agent bridge, which uses its own token.
 - The web interface communicates through Rust's `api_request`; the session token is not returned to the renderer. Rust restricts requests to the loopback `/api/v1/` namespace and disables redirects and proxies. This does not protect against privileged local software inspecting process memory or traffic. The AI chat answer is the one response delivered incrementally: `api_stream` accepts only `POST /api/v1/chat/stream`, forwards the body to the renderer as byte chunks over a Tauri channel, and `api_stream_cancel` closes the connection.
-- External links use the OS URL handler directly (`ShellExecuteW` on Windows, `/usr/bin/open` on macOS), with parsed HTTPS host validation for `leetcode.com`, `leetcode.cn`, and `github.com`; no command interpreter is invoked.
+- External links use the OS URL handler directly (`ShellExecuteW` on Windows, `/usr/bin/open` on macOS), with parsed HTTPS host validation for `leetcode.com`, `leetcode.cn`, `github.com`, `accounts.google.com` (Drive consent), `auth.openai.com` (Sign in with ChatGPT) and `chatgpt.com` (usage settings); no command interpreter is invoked.
 - Desktop Markdown, CSV, ZIP, and snapshot exports require a native save dialog. The renderer cannot choose a destination path. A unique temporary file beside the chosen destination is replaced atomically only after a complete download; cancellation and failures preserve existing files.
 
 ---
@@ -143,7 +143,7 @@ To prevent orphan background processes:
 ### 3.2 Backup, Restore, and Credential Protection
 - **Full Database Backups**: Ordinary edits commit immediately. The running server groups them into a verified `backups/latest.sqlite` snapshot after 30 seconds and flushes pending changes on clean shutdown. Imports, bulk replacements and migrations take a recovery snapshot before writing. The first verified rotating snapshot each UTC day is also retained as a daily archive for 14 distinct days.
 - **Portable Snapshot Bundles**: The application supports exporting and importing portable JSON Snapshot Bundles (`.json`). **Settings → Data** provides **Export migration file** / **Import migration file** for moving a profile between Windows and macOS.
-  - **Complete v5 migration**: Bundle v5 includes the local problem catalog, tags, practice records and operation history, imported progress history, notes, strategies and versions, weekly assignments, daily plans and versions, review state, statistics inputs, and non-sensitive settings. It replaces the target business profile after a preview and confirmation; it does not merge two profiles.
+  - **Complete v5 migration**: Bundle v5 includes the local problem catalog, tags, practice records and operation history, imported progress history, notes, strategies and versions, weekly assignments, daily plans and versions, review state, statistics inputs, and non-sensitive settings. Provider keys, ChatGPT sign-in state and AI chat conversations stay on each device. It replaces the target business profile after a preview and confirmation; it does not merge two profiles.
   - **Cross-platform workflow**: Export v5 on the source device, copy the JSON file to the new device, choose **Import migration file**, review the source/count summary (`Complete migration · v1.4.0 · ...`), and confirm replacement. The same file format works Windows → macOS and macOS → Windows.
   - **Secret Exclusion**: Provider API keys (Gemini, OpenAI, DeepSeek) are **automatically omitted** from exported bundles to avoid accidental credential leakage.
   - **Local Secret Preservation**: Importing a snapshot bundle updates settings and records without overwriting or clearing existing local API keys.
