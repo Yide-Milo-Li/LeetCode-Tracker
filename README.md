@@ -12,11 +12,11 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License"></a>
 </p>
 
-A local-first desktop workbench for algorithm practice: bring your own JSONL catalog, plan a weekly routine, record practice, review progress, and keep problem notes together. The interface supports English and Simplified Chinese, desktop windows at 1024px and above, ten theme palettes with matching native app icons, and keyboard navigation.
+A local-first desktop workbench for algorithm practice: bring your own JSONL catalog, plan a weekly routine, solve problems beside an AI chat and your notes, record practice, review progress, and keep problem notes together. The interface supports English and Simplified Chinese, desktop windows at 1024px and above, ten theme palettes with matching native app icons, and keyboard navigation.
 
 LeetCode Tracker packages the React interface, Fastify API, SQLite engine (schema v12), and a private Node.js 26.13.0 runtime into native Tauri desktop apps for **Windows 11 x64** and **Apple Silicon macOS 14+** (`aarch64-apple-darwin`) with aligned behavior and a single-file cross-device migration bundle. **End users do not need to install Node.js, npm, Git, or Rust.**
 
-Version 1.6.0 keeps AI chat history in the profile database and makes chat changes and embedded practice more reliable. Use App updates on official desktop builds from 1.4.0 onward. Upgrading from 1.3.1 or earlier requires one manual install. [1.6.0 release notes](docs/releases/1.6.0.md)
+Version 1.6.0 adds an AI chat that can read your tracker and propose changes for you to confirm, an embedded LeetCode practice view with a chat and note panel in the desktop app, and Sign in with ChatGPT for the OpenAI provider. Chat conversations stay in the profile database on this device. Use App updates on official desktop builds from 1.4.0 onward. Upgrading from 1.3.1 or earlier requires one manual install. [1.6.0 release notes](docs/releases/1.6.0.md)
 
 ## Download and start
 
@@ -36,7 +36,7 @@ Download the installer for your OS from the [latest release](https://github.com/
    - **Timezone**: Pick your local timezone (with a one-click device suggestion and quick language / light-dark switches).
    - **Problems**: Import your own JSON Lines (`.jsonl`) catalog (upload a file or paste text).
    - **Study rhythm**: Pick the recommended weekday preset (`Weekdays · 3 a day`, 1 Easy + 2 Medium with 1 review) or open **Study schedule** to customize counts, difficulty mix, topic tags, and review mode. Any step can be skipped and updated later.
-2. **Daily practice & timer (`Today` & `Problems`)**: Click a problem title to open it in your system browser, use the built-in stopwatch to time your attempt, and click the completion circle to log completion (with optional duration, outcome feedback `Independent` / `Assisted` / `Unsolved`, and short notes). Use **Add one**, **Adjust today**, or **Replace** anytime.
+2. **Daily practice & timer (`Today` & `Problems`)**: Click a problem title to open it. The desktop app shows `leetcode.com` problems in its embedded practice view, with **Ask LCT** for the chat and note panel; other links and the web version open your browser. Use the built-in stopwatch to time your attempt, and click the completion circle to log completion (with optional duration, outcome feedback `Independent` / `Assisted` / `Unsolved`, and short notes). Use **Add one**, **Adjust today**, or **Replace** anytime.
    - **Goal lists**: Open **Problems → Goal lists** to browse all lists, check their progress, or edit their contents. **Use on Today** selects the list for daily practice. Today shows daily plan progress, the selected goal’s completion in saved order, and a seven-day solve chart above the two task lists. Select a day to see its practice records. Use the list selector to switch goals. In **Today → New list**, search your catalog or paste problem IDs in practice order. In **Problems**, check rows across pages or filters and choose **Create goal list**. The draft starts in problem-number order and can be rearranged before saving. Scroll the list and check off problems as you go. **Edit** lets you reorder, replace, remove, or reopen an entry. Checking a goal-only problem on Today saves practice and offers optional details. When the goal entry is shared with today’s strategy, both entries use the same completion evidence, including an imported Accepted submission. Correcting or revoking that evidence reopens the linked entries when no other qualifying evidence remains. Older unlinked checkmarks stay local to their list.
    - In **Today**, click the star beside a strategy task or goal-list problem. Choose any folders and click **Save favorite**, or leave them unchecked to save only to **All favorites**. Click a filled star to change folders or remove the favorite.
    - In **Problems**, the star saves a problem in **All favorites** and any folders you select. To save several at once, check rows in **Problems** and choose **Favorite**. This adds them to the selected folders and keeps their existing memberships. Open **Problems → Favorites** to browse your saved problems and manage folders. In **Favorites**, check problems across folders or pages, then choose **Create goal list** or **Unfavorite**. Confirming removal clears the selected problems from every favorite folder.
@@ -68,6 +68,14 @@ The screenshot shows Today with a generated plan and an active goal list. On a r
 
 The unified Today panel combines plan completion, Add one / Adjust today actions, a built-in practice timer linked to practice records, clickable problem titles, dual-path Note navigation (go to workspace or quick-view slide drawer), and seven-day activity. Define reusable weekly strategies with a review cap (unused review slots become new problems), a new-problem difficulty mix, and topic preferences; review spacing is one learner-wide setting. Add one runs locally without model calls; remove completed items with explicit confirmation and inspect plan versions. Recommendations explain their source. Local code owns candidate membership, uniqueness, quotas, and persistence; optional Gemini, OpenAI, or DeepSeek assistance remains advisory. Routine explanations and encouragement are local; optional semantic selection is bounded and used only for an effective choice. Outcome-based review spacing and duration-shadow calibration (Settings › Practice), per-strategy time budgets and explicit optional feedback preserve hard filters. See [local recommendations](docs/local-recommendations.md) for development-candidate policies and validation limits.
 
+### AI chat and embedded practice
+
+![AI chat with a problem conversation](docs/assets/screenshots/09-ai-chat.png)
+
+Open **Ask AI** from the sidebar, the floating launcher, a problem row, or `Ctrl+J` (`⌘J` on macOS). Each problem has its own conversation, plus a general one, stored in this device's profile database. Ask for graded hints (a direction, the key observation, pseudocode, then the full solution) or a review of your attempt. With **Let the AI read my data** on, the assistant looks up your plan, catalog, practice records, progress, notes, strategies, goal lists, and favorites, and **View sources** lists what it read. It can propose practice records, note sections, favorites, and goal-list additions. With **Ask before saving** (the default), nothing is written until you confirm the card. **Save changes automatically** writes directly, and each applied change offers **Undo**. Choose the provider and model per conversation. Migration files and device sync leave conversations out.
+
+In the desktop app, catalog problems on `leetcode.com` open in an embedded practice view. Sign in to LeetCode once inside the app. **Ask LCT** opens the chat and the problem's Markdown note beside the page. Drag the divider to resize the split. Navigating to another problem inside LeetCode switches the chat and note with it. Links to other sites, including `leetcode.cn`, open in the system browser. The screenshot shows a seeded synthetic conversation; the embedded view needs the native app and is not pictured. See the [workflow guide](docs/desktop-workflow.md#solve-a-problem-with-lct) and [AI chat behavior](docs/llm-providers.md#in-app-chat).
+
 ### Progress and topic insights
 
 ![Progress analytics](docs/assets/screenshots/02-dashboard-analytics.png)
@@ -82,7 +90,7 @@ Browse a filterable problem list alongside a Markdown editor and CommonMark/GFM 
 
 ### Appearance and keyboard access
 
-Ten palettes, English/Chinese text, and light/dark/system appearance support desktop work, and selecting a palette dynamically tints the window/Dock icon to match. The eight screenshots show 1.5.1 in English with the default light palette and synthetic catalog and practice data.
+Ten palettes, English/Chinese text, and light/dark/system appearance support desktop work, and selecting a palette dynamically tints the window/Dock icon to match. The nine screenshots show 1.6.0 in English with the default light palette and synthetic catalog, practice, and chat data.
 
 | Shortcut | Action |
 | --- | --- |
@@ -90,6 +98,7 @@ Ten palettes, English/Chinese text, and light/dark/system appearance support des
 | `/` | Focus catalog search |
 | `n` | Open manual practice entry |
 | `?` | Show keyboard help |
+| `⌘J` / `Ctrl+J` | Open or close AI chat |
 | `Esc` | Dismiss the active overlay |
 | `⌘S` / `Ctrl+S` | Save active note in Notes workspace |
 | `⌘\` / `Ctrl+\` | Toggle Notes focus mode |
@@ -114,8 +123,9 @@ See the [workflow guide](docs/desktop-workflow.md) for input guards and context-
 - The installed desktop profile stores SQLite and backups under `%LOCALAPPDATA%\com.leetcodetracker.desktop\` on Windows or `~/Library/Application Support/com.leetcodetracker.desktop/` on macOS. It does not automatically adopt a source checkout's `.local` database.
 - API keys are stored in local SQLite settings without operating-system credential encryption. Raw database backups can contain keys; keep them private.
 - AI features send task-relevant inputs to the selected provider or configured gateway. These can include candidate problem metadata, strategy/override text, pasted progress text, or explicitly selected note text for AI formatting. Existing code blocks, inline code, formulas, links and other protected blocks are not sent as provider text. AI-assisted progress import and AI note formatting require a working provider; local note formatting does not.
-- Supported models and per-model reasoning effort controls in Settings: **Google Gemini** (`models/gemini-4-hydrogen` via `thinkingConfig.thinkingLevel`), **OpenAI** (`gpt-6-luna`, `gpt-6.1-terra` via `reasoning_effort`), and **DeepSeek** (`deepseek-flash` via `reasoning_effort` and `thinking`).
-- Portable **Snapshot Bundle v5** (SQLite schema v12) is the complete one-time Windows ↔ macOS migration path for the catalog, saved practice progress, history, notes, plans, review state, and non-sensitive settings (`Settings → Data → Export migration file` / `Import migration file`). It excludes provider keys, preserves keys already configured on the target, validates references before writing, and replaces the target business profile only after confirmation. Legacy v1 bundles remain partial restore files; v2/v3 imports remain supported (v2 maps missing outcomes to unknown). Incompatible legacy exports fail explicitly rather than dropping newer policy/feedback semantics.
+- Supported models and per-model reasoning effort controls in Settings: **Google Gemini** (`models/gemini-4-hydrogen` via `thinkingConfig.thinkingLevel`), **OpenAI** (`gpt-6-luna`, `gpt-6.1-terra` via `reasoning_effort`), and **DeepSeek** (`deepseek-flash` via `reasoning_effort` and `thinking`). OpenAI can also run on a ChatGPT plan through **Sign in with ChatGPT**, which lists the models your account offers. Sign-in state stays on the device.
+- AI chat sends the conversation, the attached problem's practice summary and saved note, and any lookup results to the selected provider. Conversations, ChatGPT tokens, and API keys are stored unencrypted in local SQLite and appear in raw backups.
+- Portable **Snapshot Bundle v5** (SQLite schema v12) is the complete one-time Windows ↔ macOS migration path for the catalog, saved practice progress, history, notes, plans, review state, and non-sensitive settings (`Settings → Data → Export migration file` / `Import migration file`). It excludes provider keys, ChatGPT sign-in state and AI chat conversations, preserves keys already configured on the target, validates references before writing, and replaces the target business profile only after confirmation. Legacy v1 bundles remain partial restore files; v2/v3 imports remain supported (v2 maps missing outcomes to unknown). Incompatible legacy exports fail explicitly rather than dropping newer policy/feedback semantics.
 
 - **Device sync**: Settings → Sync publishes and receives complete snapshots through a sync folder (for example Google Drive for desktop) or directly through the Google Drive app data folder. Official installers use LCT's built-in OAuth client. Developers running from source can supply their own. One device is active at a time; forks are reported, never merged silently. See [device sync](docs/sync.md).
 
@@ -146,6 +156,7 @@ flowchart LR
     API --> DB[(Local SQLite v12)]
     API -. Optional requests .-> AI[Selected AI provider]
     Host --> OS[Native save dialog and browser URL handler]
+    Host --> Practice[Embedded leetcode.com practice view]
 ```
 
 The host validates the startup handshake, owns the sidecar process (with a Windows Job Object on Windows and bounded graceful stdin shutdown plus `Drop` termination on macOS), and waits for graceful shutdown before enforcing its deadline. Browser source mode uses HTTP directly. See [architecture](docs/architecture.md).

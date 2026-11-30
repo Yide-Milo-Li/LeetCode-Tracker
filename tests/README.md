@@ -1,12 +1,16 @@
 # Testing boundaries
 
+## 1.6.0 verification
+
+`chat` covers the chat stream, read tools, confirmed and automatic changes, all-or-nothing undo and stored conversations in `chat_threads`. `web-chat` covers the panel, per-conversation model choice, the move from browser storage and the practice chat and note panel. `chat` also checks that conversations stay out of migration files and the sync content hash, `migration-bundle` requires every table to be either migrated or device-local, and `openai-oauth` keeps ChatGPT sign-in state out of exports. The macOS native job also runs `practice-browser.e2e.mjs` against a stand-in problem site. See [release verification](../docs/status.md) for the latest results.
+
 ## 1.5.0 verification
 
 `server-planning-api` verifies ordered goal edits and linked completion after practice corrections and revocations. `server-api` covers favorites, and `mcp-write` exercises guarded membership edits and paged reads through stdio. `server-dashboard-api` covers Today activity against full statistics. `device-sync` covers a delayed upload with a concurrent local write using a simulated Drive server. See [release verification](../docs/status.md) for the latest results.
 
 ## 1.4.1 verification
 
-Branch CI runs the application suite, Windows desktop checks and installer build, Apple Silicon packaging and migration checks, and a separate WKWebView migration job. Tag builds also verify the updater package signatures before staging a draft. The README gallery was refreshed with synthetic data for 1.4.0. Installed-app results for earlier builds are recorded in [implementation status](../docs/status.md). [CI runs](https://github.com/Yide-Milo-Li/LeetCode-Tracker/actions/workflows/ci.yml)
+Branch CI runs the application suite, Windows desktop checks and installer build, Apple Silicon packaging and migration checks, and a separate WKWebView job for the migration flow and the embedded practice view. Tag builds also verify the updater package signatures before staging a draft. The README gallery was refreshed with synthetic data for 1.6.0. Installed-app results for earlier builds are recorded in [implementation status](../docs/status.md). [CI runs](https://github.com/Yide-Milo-Li/LeetCode-Tracker/actions/workflows/ci.yml)
 
 ## Published release baselines
 
@@ -14,7 +18,7 @@ The Release 1.3.1 suite passed **525 JavaScript/Web/sidecar tests (333 backend/d
 
 The Release 1.3.0 suite passed **519 JavaScript/Web/sidecar tests (333 backend/domain/storage + 185 Web DOM + 1 isolated bundle) and 11 Rust tests**, plus remote CI `2/2` isolated WKWebView E2E specs. Older phase counts below are historical. Typecheck, docs, production Vite build, 8 regenerated showcase screenshots, Rust fmt/clippy, macOS `.app`/`.dmg` packaging, and Windows NSIS packaging are covered across local and CI runs. Remote CI and manual Gatekeeper/clean-VM acceptance are separate; see [current status](../docs/status.md) and [release notes](../docs/releases/1.3.0.md).
 
-Run `npm test` for the current complete local suite. `npm run test:web` runs the 190 rendered web component tests separately. The older 289-test breakdown below is historical. `npm run check` includes TypeScript and TSX test files (`tsc --noEmit`). Tests use in-memory or temporary databases and never require private data, credentials, remote services, or `apps/web/dist`.
+Run `npm test` for the current complete local suite. `npm run test:web` runs the rendered web component tests separately. The older 289-test breakdown below is historical. `npm run check` includes TypeScript and TSX test files (`tsc --noEmit`). Tests use in-memory or temporary databases and never require private data, credentials, remote services, or `apps/web/dist`.
 
 Coverage includes:
 

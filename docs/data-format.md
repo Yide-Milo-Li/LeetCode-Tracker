@@ -100,7 +100,8 @@ The local SQLite catalog schema is defined in [schema.ts](../packages/database/s
 - **`import_results`**: Complete committed response, including line errors, keyed by import ID for durable retry replay.
 - **`import_history`**: Audit log recording ingestion timestamps, lines processed, inserted/updated/unchanged/duplicate counts, and error counts.
 - **`catalog_meta`**: Key-value metadata storing revisions, review baseline, and last import time. Goal-list documents store ordered entries, completion, and an optional link to the assignment time used to evaluate practice evidence. Favorite folder names and per-problem memberships have separate keys. Bundle v5 validates these entries against the exported catalog and folder IDs on restore.
-- **`settings`**: User preferences table storing `language` ('en' | 'zh'), `theme` ('light' | 'dark' | 'system'), and `timezone` (string | null).
+- **`settings`**: Key-value preferences, including `language` ('en' | 'zh'), `theme` ('light' | 'dark' | 'system') and `timezone` (string | null), plus provider configuration and keys, `sync_*` state and `openai_oauth_*` sign-in state. Keys and device-local entries are excluded from bundles and sync.
+- **`chat_threads`**: Device-local AI chat conversations (`key`, `payload_json`, `used_at`). Created on open without a schema version change; excluded from Snapshot Bundles, device sync and the sync content hash, but included in raw SQLite backups.
 - **`schema_version`**: Tracks applied database schema version (currently v12).
 - **`practice_records`**: Stores individual practice attempts, including optional `outcome` ('independent' | 'assisted' | 'unsolved' | null) with index `idx_practice_records_outcome`.
 

@@ -13,12 +13,12 @@ All maintained documentation is English. The app supports Chinese and English ac
 - [Application boundaries](application-boundaries.md): Shared HTTP and MCP operations, write ownership and the desktop bridge.
 - [MCP and LCT setup](../apps/mcp/README.md): Connect an AI client to the local profile and install practice shortcuts in the desktop app.
 - [Device sync](sync.md): Transfer your profile through a sync folder or the Google Drive app data folder. Includes setup for official installers and source runs, fork handling and limits.
-- [AI provider configuration](llm-providers.md): Supported Gemini (`gemini-4-hydrogen`), OpenAI (`gpt-6-luna`, `gpt-6.1-terra`), and DeepSeek (`deepseek-flash`) models, Sign in with ChatGPT for OpenAI, per-model reasoning effort controls, credential isolation, and fallback policies.
+- [AI provider configuration](llm-providers.md): Supported Gemini (`gemini-4-hydrogen`), OpenAI (`gpt-6-luna`, `gpt-6.1-terra`), and DeepSeek (`deepseek-flash`) models, Sign in with ChatGPT for OpenAI, per-model reasoning effort controls, credential isolation, fallback policies, and in-app AI chat.
 
 ## Product & Desktop Workflows
 
 - [Requirements](requirements.md): Personal practice workbench requirements, scope boundaries, and desktop UX rules.
-- [Desktop workflow guide](desktop-workflow.md): Keyboard shortcuts, layout guidelines, and daily problem-solving flows.
+- [Desktop workflow guide](desktop-workflow.md): Keyboard shortcuts, layout guidelines, daily problem-solving flows, and the embedded practice view with its chat and note panel.
 - [Topic practice insights](topic-practice-insights.md): Spaced repetition policies, evidence-based topic knowledge profiles, and adaptive review rules.
 - [Roadmap](roadmap.md): Milestone progression, delivered phases, and planned iterations.
 

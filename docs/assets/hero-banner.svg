@@ -167,7 +167,7 @@
     <g transform="translate(18, 282)">
       <rect width="368" height="26" rx="5" fill="#152018" stroke="#253529" stroke-width="0.8"/>
       <circle cx="14" cy="13" r="3.5" fill="#81c784"/>
-      <text x="26" y="17" font-family="monospace" font-size="10.5" fill="#a5d6a7">Local Fastify + SQLite • Schema v10</text>
+      <text x="26" y="17" font-family="monospace" font-size="10.5" fill="#a5d6a7">Local Fastify + SQLite • Schema v12</text>
     </g>
   </g>
 </svg>
