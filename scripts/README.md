@@ -54,13 +54,9 @@ The matrix verifies persisted language/theme after a full document reload, check
 
 `npm run benchmark:phase16` uses synthetic 4,046-problem catalogs and 10k/50k-record in-memory stores. Run it without concurrent tests for meaningful timing. `npm run verify:phase16` requires a built frontend and local Chrome, then uses a separate profile, loopback server and mocked model. Both save ignored evidence under `.local/evidence/phase16/`; neither reads private data nor calls a live provider.
 
-## Chinese promotional assets
-
-`npm run assets:social-zh` seeds an isolated in-memory store with 4,046 fictional problems from `social-catalog.ts`, plus synthetic practice and notes. It requires a built frontend and local Chrome. It does not read the private JSONL backup or call live providers. Running it replaces images under `docs/assets/social-zh/`; the catalog regression test verifies seed compatibility without regenerating images.
-
 ## README showcase
 
-`npm run assets:screenshots` uses the same fictional 4,046-problem catalog as the social capture script, isolated SQLite and Chrome profiles, and empty provider keys. Run `npm run build` first. It refreshes all nine images under `docs/assets/screenshots/` in light mode with the default palette and English text; set `README_SCREENSHOT_THEME=dark`, `README_SCREENSHOT_LANG=zh` or `README_SCREENSHOT_DIR=<dir>` to capture other variants elsewhere; it does not read private backups or call providers. Before the last image it saves a placeholder DeepSeek key so the chat composer is enabled, and seeds a synthetic problem conversation; no question is sent. Temporary synthetic profiles stay under ignored `.local/` for inspection. These screenshots demonstrate browser UI, not native acceptance.
+`npm run assets:screenshots` seeds the fictional 4,046-problem catalog from `social-catalog.ts` (its regression test checks seed compatibility), isolated SQLite and Chrome profiles, and empty provider keys. Run `npm run build` first. It refreshes all nine images under `docs/assets/screenshots/` in light mode with the default palette and English text; set `README_SCREENSHOT_THEME=dark`, `README_SCREENSHOT_LANG=zh` or `README_SCREENSHOT_DIR=<dir>` to capture other variants elsewhere; it does not read private backups or call providers. Before the last image it saves a placeholder DeepSeek key so the chat composer is enabled, and seeds a synthetic problem conversation; no question is sent. Temporary synthetic profiles stay under ignored `.local/` for inspection. These screenshots demonstrate browser UI, not native acceptance.
 
 
 ## Phase 39 offline comparison
