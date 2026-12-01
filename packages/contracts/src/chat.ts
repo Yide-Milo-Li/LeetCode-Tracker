@@ -50,6 +50,8 @@ export type ChatModelSelection = z.infer<typeof chatModelSelectionSchema>;
 export const chatRequestSchema = z.object({
   messages: z.array(chatMessageSchema).min(1).max(CHAT_MAX_MESSAGES),
   context: chatContextSchema.optional(),
+  /** Graded hint button. Restricts the request to catalog metadata and conversation history. */
+  preset: z.literal('hint').optional(),
   /** Interface language; the model still answers in the language the user writes in. */
   lang: z.enum(['en', 'zh']).optional(),
   /** Only the named workspace or settings tab, never the full URL or draft. */
@@ -174,8 +176,8 @@ export type ChatStreamEvent =
   /** A change was applied while answering with full access. */
   | { type: 'action-applied'; action: ChatActionProposal; undo?: ChatUndo }
   | { type: 'done'; provider: z.infer<typeof llmProviderSchema>; model: string }
-  /** The local catalog supplied navigation choices without calling a model. */
-  | { type: 'done'; source: 'catalog' }
+  /** A direct local lookup answered without calling a model. */
+  | { type: 'done'; source: 'catalog' | 'tracker' }
   /** `error` is a stable code such as `CHAT_QUOTA`; `message` is an English fallback. */
   | { type: 'error'; error: string; message: string };
 

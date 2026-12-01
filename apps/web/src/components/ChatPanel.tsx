@@ -684,8 +684,8 @@ export function ChatPanel({
               <summary>{zh ? `发送给 ${providerName} 的数据` : `What goes to ${providerName}`}</summary>
               <p>
                 {problem
-                  ? (zh ? '提问和近期对话会随题目资料、近期练习和已保存的笔记一起发送。'
-                    : 'Your question and recent turns go with problem details, recent attempts and your saved note.')
+                  ? (zh ? '三级提示按钮会发送提问、对话和题目资料。其他模型请求还可能附带近期练习和已保存的笔记。'
+                    : 'Hint buttons send your question, conversation and problem details. Other model requests can also include recent attempts and your saved note.')
                   : (zh ? '每次发送本次提问及相关的近期对话。' : 'Each request includes your question and recent turns from this conversation.')}
               </p>
               {dataAccess && <p>{zh

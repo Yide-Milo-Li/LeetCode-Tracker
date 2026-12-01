@@ -154,6 +154,8 @@ test('a failure after the stream opened arrives as an error event and keeps earl
   await broken.app.close();
 });
 
+const fixtureNote = `## Idea\n\nTwo pointers from both ends.\n\n${'filler '.repeat(2000)}`;
+
 /** Give the profile two problems, one failed attempt at #42 and a long note on it. */
 async function seedProfile(app: Awaited<ReturnType<typeof buildApp>>) {
   const catalog = [
@@ -167,8 +169,7 @@ async function seedProfile(app: Awaited<ReturnType<typeof buildApp>>) {
   assert.equal((await app.inject({ method: 'POST', url: '/api/v1/practice-records', payload: {
     questionFrontendId: '42', practicedAt: '2026-03-01T10:00:00Z', completed: false, notes: 'Forgot the right-max pass',
   } })).statusCode, 201);
-  const note = `## Idea\n\nTwo pointers from both ends.\n\n${'filler '.repeat(2000)}`;
-  assert.equal((await app.inject({ method: 'PUT', url: '/api/v1/notes/42', payload: { content: note } })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'PUT', url: '/api/v1/notes/42', payload: { content: fixtureNote } })).statusCode, 200);
 }
 
 test('the attached problem comes from the tracker and is sent as reference data', async () => {
@@ -1412,4 +1413,101 @@ test('a profile opened by this build gains the conversation table without a sche
   new CatalogStore(db, { skipBackup: true });
   assert.equal(version(), before);
   assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'chat_threads'").get()!.n, 1);
+});
+
+test('replays local reads, the hint ladder and ordinary chat against one synthetic profile', async t => {
+  const { app, calls } = await chatApp(async params => {
+    params.onDelta('Fixture answer.');
+    return { model: 'fixture', provider: 'openai', usage };
+  });
+  t.after(() => app.close());
+  await seedProfile(app);
+  const { hintPrompt, reviewPrompt, saveNotePrompt } = await import('../apps/web/src/chat/chat-presets.ts');
+  const problem = { frontendId: '42', title: 'Trapping Rain Water' };
+  const cases = [
+    { name: 'remaining', question: '今天的计划还有几题没完成？' },
+    { name: 'quote', question: '原样给我看这道题已保存的笔记。' },
+    ...[1, 2, 3].map(level => ({ name: 'hint-' + level, question: hintPrompt(level, 'zh', problem) })),
+    { name: 'review', question: reviewPrompt('zh', problem) },
+    { name: 'write-note', question: saveNotePrompt('zh', problem) },
+    { name: 'compound', question: '今天的计划还有几题没完成，先做哪道比较好？' },
+  ];
+  const hints: ChatMessage[] = [];
+  for (const { name, question } of cases) {
+    const isHint = name.startsWith('hint-');
+    const previous = isHint ? hints : [];
+    const message = { role: 'user' as const, content: question };
+    const offset = calls.length;
+    const response = await post(app, {
+      messages: [...previous, message], context: { frontendId: '42' }, lang: 'zh',
+      ...(isHint ? { preset: 'hint' } : {}),
+    });
+    const reply = events(response.payload);
+    assert.equal(reply.at(-1)?.type, 'done', name);
+    const requests = calls.slice(offset);
+    if (name === 'remaining' || name === 'quote') {
+      assert.deepEqual(reply.at(-1), { type: 'done', source: 'tracker' });
+      assert.equal(requests.length, 0);
+      assert.deepEqual(reply[1], { type: 'delta', text: name === 'remaining' ? '今天还没有生成计划。' : fixtureNote });
+    } else {
+      assert.equal(requests.length, 1);
+      const [request] = requests;
+      assert.deepEqual(request.messages, [...previous, message]);
+      if (isHint) {
+        assert.equal(request.tools, undefined);
+        assert.match(request.systemInstruction, /Two Pointers/);
+        assert.doesNotMatch(request.systemInstruction, /filler|Forgot the right-max pass|contentHash/);
+      } else {
+        assert.equal(request.tools?.length, CHAT_TOOL_NAMES.length + CHAT_ACTION_NAMES.length);
+        assert.match(request.systemInstruction, /Forgot the right-max pass/);
+      }
+    }
+    const bytes = requests.reduce((sum, { systemInstruction, messages, tools }) =>
+      sum + Buffer.byteLength(JSON.stringify({ systemInstruction, messages, tools })), 0);
+    t.diagnostic(`${name}: ${requests.length} mock calls, ${bytes} serialized input bytes`);
+    if (isHint) hints.push(message, { role: 'assistant', content: 'Fixture answer.' });
+  }
+});
+
+test('direct reads respect the profile day, the attached problem and the scope of the question', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 10, 20, 1) });
+  const { app, calls } = await chatApp(async () => ({ model: 'fixture', provider: 'openai', usage }));
+  t.after(() => app.close());
+  await seedProfile(app);
+  const ask = async (content: string, options: object = {}) =>
+    events((await post(app, { messages: [{ role: 'user', content }], ...options })).payload);
+  const count = "How many problems are left in today's plan?";
+  const quote = 'Show my saved note for this problem verbatim.';
+  await app.inject({ method: 'PATCH', url: '/api/v1/settings', payload: { timezone: 'America/Los_Angeles' } });
+  const strategy = await app.inject({ method: 'POST', url: '/api/v1/strategies', payload: {
+    name: 'One easy problem', weekdays: [0, 1, 2, 3, 4, 5, 6],
+    rules: { dailyCount: 1, difficulty: { Easy: 100, Medium: 0, Hard: 0 }, tags: [], premium: false,
+      reviewEnabled: false, reviewPercent: null, preference: '' },
+  } });
+  assert.equal(strategy.statusCode, 201, strategy.body);
+  const plan = (await app.inject({ method: 'POST', url: '/api/v1/daily-plans/ensure' })).json().plan;
+  assert.equal(plan.date, '2026-11-19');
+  assert.deepEqual((await ask(count))[1], { type: 'delta', text: 'Problems remaining in today’s plan: 1.' });
+  t.mock.timers.tick(1);
+  const logged = await app.inject({ method: 'POST', url: '/api/v1/practice-records', payload: {
+    todayItem: { planId: plan.id, itemId: plan.items[0].id }, questionFrontendId: plan.items[0].problem.questionFrontendId,
+    completed: true, practicedAt: new Date().toISOString(), timePrecision: 'datetime',
+  } });
+  assert.equal(logged.statusCode, 201, logged.body);
+  assert.deepEqual((await ask(count))[1], { type: 'delta', text: 'Problems remaining in today’s plan: 0.' });
+
+  const note = '## Insight\n\n' + '双指针\n'.repeat(6500) + '\n```js\nreturn left;\n```\n';
+  assert.equal((await app.inject({ method: 'PUT', url: '/api/v1/notes/42', payload: { content: note } })).statusCode, 200);
+  const attached = { context: { frontendId: '42' }, dataAccess: false };
+  const answer = await ask(quote, attached);
+  assert.deepEqual(answer[1], { type: 'delta', text: note });
+  assert.deepEqual((await ask(quote, { context: { frontendId: '1' } }))[1],
+    { type: 'delta', text: 'There is no saved note content for this problem.' });
+  assert.equal(calls.length, 0);
+  for (const reply of [
+    await ask(count, attached),
+    await ask(quote),
+    await ask('Show my saved note for this problem verbatim and explain the code.', attached),
+  ]) assert.deepEqual(reply.at(-1), { type: 'done', provider: 'openai', model: 'fixture' });
+  assert.equal(calls.length, 3);
 });

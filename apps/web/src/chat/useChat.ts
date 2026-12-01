@@ -17,6 +17,7 @@ import { ApiError } from '../platform/index.ts';
 import type { Language } from '../i18n.ts';
 import type { ChatChange } from './chat-changes.ts';
 import { requestTurns } from './chat-history.ts';
+import { HINT_COUNT } from './chat-presets.ts';
 import { getChatDataAccess, getChatWritePermission } from './chat-settings.ts';
 import { streamChat } from './chat-stream.ts';
 import {
@@ -293,7 +294,9 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     const answerId = crypto.randomUUID();
     const dataAccess = getChatDataAccess();
     const sessionNote = history.at(-1)?.preset === 'session-note';
-    const fullAccess = !sessionNote && dataAccess && getChatWritePermission() === 'full';
+    const hint = history.at(-1)?.hint;
+    const gradedHint = hint && hint.frontendId === thread.problem?.frontendId && hint.level >= 1 && hint.level <= HINT_COUNT;
+    const fullAccess = !gradedHint && !sessionNote && dataAccess && getChatWritePermission() === 'full';
     const answer: ChatEntry = {
       id: answerId, role: 'assistant', content: '', state: 'streaming',
       ...(fullAccess ? { writeOutcomeUnknown: true } : {}),
@@ -362,6 +365,7 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     const request: ChatRequest = {
       // A session note already carries this visit's evidence. Earlier visits must not leak into it.
       messages: requestTurns(sessionNote ? history.slice(-1) : history),
+      ...(gradedHint ? { preset: 'hint' } : {}),
       context: thread.problem ? { frontendId: thread.problem.frontendId } : {},
       lang: langRef.current,
       ...(dataAccess && pageRef.current ? { page: pageRef.current } : {}),

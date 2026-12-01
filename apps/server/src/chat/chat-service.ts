@@ -18,6 +18,7 @@ import { z } from 'zod';
 import { chatModelPresets, isValidDynamicOpenaiModel, resolveModelReasoningEffort } from '../../../../packages/contracts/src/llm-models.ts';
 import { chatLanguageHint } from '../../../../packages/contracts/src/chat-language.ts';
 import { problemOpeningChoices } from './problem-navigation.ts';
+import { localRead } from './local-reads.ts';
 import { problemWorkspaceHref, settingsNames, visibleSections, workspaceNames, workspaceViews } from '../../../../packages/contracts/src/workspace-links.ts';
 import type {
   ChatActionProposal, ChatActionReceipt, ChatActionRequest, ChatContext, ChatContextSummary, ChatModelSelection, ChatRequest, ChatStatus, ChatStreamEvent, ChatUndo,
@@ -307,14 +308,15 @@ export class ChatService {
       const hint = request.messages.filter(turn => turn.role === 'user').map(turn => chatLanguageHint(turn.content)).findLast(Boolean);
       const lang = hint ?? request.lang ?? 'en';
       const choices = await problemOpeningChoices(this.ctx.application, request, lang);
-      if (choices) {
+      const local = choices ?? await localRead(this.ctx.application, request, lang);
+      if (local !== undefined) {
         assertActiveRequest();
         emit({ type: 'context', context: {} });
-        emit({ type: 'delta', text: choices });
-        emit({ type: 'done', source: 'catalog' });
+        emit({ type: 'delta', text: local });
+        emit({ type: 'done', source: choices ? 'catalog' : 'tracker' });
         return;
       }
-      const { summary, text } = await this.resolveContext(request.context, lang);
+      const { summary, text } = await this.resolveContext(request.context, lang, request.preset);
       emit({ type: 'context', context: summary });
       const streamChat = assistant.streamChat?.bind(assistant);
       if (!streamChat) throw new LLMError('CHAT_NOT_CONFIGURED', 'Configure an AI provider in Settings.', 503);
@@ -322,7 +324,7 @@ export class ChatService {
       // What the model is offered, from most to least; a refused offer falls back one step.
       const fullAccess = request.writePermission === 'full';
       const actionSpecs = fullAccess ? this.fullAccessActionSpecs : this.confirmActionSpecs;
-      const offers = request.dataAccess === false
+      const offers = request.dataAccess === false || request.preset === 'hint'
         ? [{ tools: [] as ChatToolSpec[], rules: [NO_TOOLS_INSTRUCTION] }]
         : [
           {
@@ -746,9 +748,16 @@ export class ChatService {
   }
 
   /** Build the model-facing context text and the summary shown to the user. */
-  private async resolveContext(context: ChatContext | undefined, lang: 'en' | 'zh' | undefined): Promise<{ summary: ChatContextSummary; text: string }> {
+  private async resolveContext(context: ChatContext | undefined, lang: 'en' | 'zh' | undefined, preset: ChatRequest['preset']): Promise<{ summary: ChatContextSummary; text: string }> {
     const summary: ChatContextSummary = {};
     if (!context?.frontendId) return { summary, text: '' };
+    if (preset === 'hint') {
+      const { problem } = await this.ctx.application.catalog.read({}, { frontendId: context.frontendId });
+      if (!problem) return { summary, text: '' };
+      summary.problem = { frontendId: problem.questionFrontendId, title: problem.title, url: problem.url };
+      const metadata = { ...summary.problem, difficulty: problem.difficulty, tags: problem.topicTags.map(tag => tag.name) };
+      return { summary, text: JSON.stringify(metadata) };
+    }
 
     // The note template and related notes are for writing notes; they would only cost tokens here.
     const data = await this.readProblem({ frontendId: context.frontendId, maxRelated: 0, ...(lang ? { lang } : {}) });
