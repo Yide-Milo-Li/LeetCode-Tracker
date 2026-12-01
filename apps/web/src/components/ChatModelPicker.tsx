@@ -119,8 +119,8 @@ function ModelChoices({ lang, active, providers, hasHistory, hasProblem, busy, o
           : (zh ? `下一条消息将发送给 ${name}。` : `Your next message goes to ${name}.`)}</p>
         {hasProblem && <details key={draft.provider} className="chat-data-note">
           <summary>{zh ? '发送内容' : 'What gets sent'}</summary>
-          <p>{zh ? '随提问附带可用的题目资料、近期练习和已保存的笔记。'
-            : 'Your question includes available problem details, recent attempts, and your saved note.'}</p>
+          <p>{zh ? '三级提示按钮只附带题目资料。其他模型请求还可能附带近期练习和已保存的笔记。'
+            : 'Hint buttons attach problem details. Other model requests can also include recent attempts and your saved note.'}</p>
         </details>}
       </>}
       {busy && changed && <p>{zh ? '当前回答会继续使用原模型。' : 'The current reply will finish with its original model.'}</p>}

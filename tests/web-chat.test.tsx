@@ -380,7 +380,8 @@ it('switches chat recipients with a preview, keeping the draft, recent turns and
   assert.equal(details.open, false);
   await click(summary);
   assert.equal(details.open, true);
-  assert.match(details.textContent ?? '', /recent attempts, and your saved note/);
+  assert.match(details.textContent ?? '', /Hint buttons attach problem details/);
+  assert.match(details.textContent ?? '', /Other model requests can also include recent attempts and your saved note/);
   await dismissPicker();
   await openHistory();
   await click(screen.getByRole('button', { name: /^General/ }));
@@ -1024,7 +1025,7 @@ it('offers graded hints for the attached problem, then the solution, and a revie
   assert.deepEqual(practice.mock.calls[0].arguments[0], { questionFrontendId: '42', limit: 1, status: 'active' });
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Give me a hint' })); });
   await waitFor(() => screen.getByText('Think about what bounds the water.'));
-  assert.deepEqual(requests[0], { messages: [{ role: 'user', content: hintPrompt(1, 'en', rain) }], context: { frontendId: '42' }, lang: 'en', provider: 'openai' });
+  assert.deepEqual(requests[0], { messages: [{ role: 'user', content: hintPrompt(1, 'en', rain) }], preset: 'hint', context: { frontendId: '42' }, lang: 'en', provider: 'openai' });
   // The short label expands to the exact prompt sent to the model.
   const hint = screen.getByText('Hint 1/3 · Give me a direction');
   assert.equal(hint.closest('details')?.open, false);
@@ -1042,6 +1043,7 @@ it('offers graded hints for the attached problem, then the solution, and a revie
   assert.equal(lastQuestion(), hintPrompt(3, 'en', rain));
   await press('Show the solution', 5);
   assert.equal(lastQuestion(), hintPrompt(4, 'en', rain));
+  assert.deepEqual(requests.map(request => request.preset), ['hint', 'hint', 'hint', 'hint', undefined]);
   // Nothing is left on the ladder.
   await waitFor(() => screen.getByRole('button', { name: 'Send' }));
   assert.equal(nextHint(), null);
@@ -1097,7 +1099,7 @@ it('opens on the asked problem and sends the preset when another view asks', asy
 
   await act(async () => { view.rerender(launcher({ id: 1, problem: { frontendId: '15', title: '3Sum' }, action: { kind: 'hint' } })); });
   await waitFor(() => assert.equal(requests.length, 1));
-  assert.deepEqual(requests[0], { messages: [{ role: 'user', content: hintPrompt(1, 'zh', threeSum) }], context: { frontendId: '15' }, lang: 'zh', provider: 'gemini' });
+  assert.deepEqual(requests[0], { messages: [{ role: 'user', content: hintPrompt(1, 'zh', threeSum) }], preset: 'hint', context: { frontendId: '15' }, lang: 'zh', provider: 'gemini' });
   assert.equal(screen.getByRole('heading', { name: '#15 3Sum' }).tagName, 'H2');
 
   // A later request continues that problem's conversation, here with a review of one named attempt.
@@ -1950,7 +1952,7 @@ it('sends a preset about the problem it was asked about, even once another one i
   await act(async () => { resolveStatus({ configured: true, provider: 'openai', model: 'gpt-6-luna' }); });
 
   await waitFor(() => assert.equal(requests.length, 1));
-  assert.deepEqual(requests[0], { messages: [{ role: 'user', content: hintPrompt(1, 'en', threeSum) }], context: { frontendId: '15' }, lang: 'en', provider: 'openai' });
+  assert.deepEqual(requests[0], { messages: [{ role: 'user', content: hintPrompt(1, 'en', threeSum) }], preset: 'hint', context: { frontendId: '15' }, lang: 'en', provider: 'openai' });
   // The answer lands in the conversation of #15; the one in view stays the one the user chose.
   assert.ok(screen.getByRole('heading', { name: '#42 Trapping Rain Water' }));
   assert.equal(screen.queryByText(hintPrompt(1, 'en', threeSum)), null);
