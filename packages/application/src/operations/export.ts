@@ -15,9 +15,8 @@ export function createExportOperations(context: ApplicationContext) {
   /** obsidian: validates input and preserves existing business rules. */
   const obsidian = async (input: unknown = {}) => {
     const parseRes = exportKnowledgeQuerySchema.safeParse(input);
-    const scope = parseRes.success ? parseRes.data.scope : 'all';
-    const systemLang = (store.getSettings().language as 'en' | 'zh' | undefined) ?? 'en';
-    const lang = parseRes.success && parseRes.data.lang ? parseRes.data.lang : systemLang;
+    if (!parseRes.success) return fail(400, { error: 'INVALID_QUERY', message: parseRes.error.message });
+    const { scope, lang } = parseRes.data;
 
     const zipBuffer = store.generateObsidianZip(scope, lang);
     return artifact(zipBuffer, 'application/zip', "leetcode-obsidian-vault.zip");
@@ -37,7 +36,9 @@ export function createExportOperations(context: ApplicationContext) {
   /** notion: validates input and preserves existing business rules. */
   const notion = async (input: unknown = {}) => {
       const table = (input as Record<string, string | undefined>).table;
-      const csvs = store.generateNotionCsvs();
+      const query = exportKnowledgeQuerySchema.safeParse(input);
+      if (!query.success) return fail(400, { error: 'INVALID_QUERY', message: query.error.message });
+      const csvs = store.generateNotionCsvs(query.data.scope);
 
       if (table === 'summary') {
         return artifact(csvs.problemsSummaryCsv, 'text/csv; charset=utf-8', "leetcode-problems-summary.csv");
@@ -63,6 +64,7 @@ export function createExportOperations(context: ApplicationContext) {
       const lang: 'en' | 'zh' = queryLang === 'zh' || queryLang === 'en' ? queryLang : systemLang;
 
       const note = store.getProblemNote(frontendId);
+      const snapshot = store.getProgressSnapshot(problem.questionId, 'id');
       const practiceRes = store.queryPracticeRecords({ questionFrontendId: frontendId, limit: 100, page: 1 });
       const filename = formatProblemFilename(problem.questionFrontendId, problem.titleSlug);
 
@@ -74,6 +76,7 @@ export function createExportOperations(context: ApplicationContext) {
         difficulty: problem.difficulty,
         url: problem.url,
         tags: problem.topicTags.map((t) => t.name),
+        snapshotAccepted: snapshot?.status === 'active' ? snapshot.hasAccepted : undefined,
         practices: practiceRes.items.map((r) => ({
           practicedAt: r.practicedAt,
           completed: r.completed,

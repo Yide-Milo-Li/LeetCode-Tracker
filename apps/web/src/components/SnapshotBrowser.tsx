@@ -34,7 +34,7 @@ export function SnapshotDetails({
   const [reason, setReason] = useState('');
   useEffect(() => {
     let active = true;
-    Promise.all([api.getProgressSnapshot(questionId), api.getProgressSnapshotHistory(questionId)])
+    Promise.all([api.getProgressSnapshot(questionId, 'id'), api.getProgressSnapshotHistory(questionId, 'id')])
       .then(([current, audit]) => {
         if (active) {
           setSnapshot(current);
@@ -65,14 +65,14 @@ export function SnapshotDetails({
     setError('');
     try {
       const saved = revoke
-        ? await api.revokeProgressSnapshot(questionId, reason || undefined)
+        ? await api.revokeProgressSnapshot(questionId, reason || undefined, 'id')
         : await api.updateProgressSnapshot(questionId, {
             lastSubmittedAt: time,
             timePrecision: time.includes('T') ? 'datetime' : 'date',
             lastResult: result,
             totalSubmissions: count,
             reason: reason || undefined,
-          });
+          }, 'id');
       setSnapshot(saved);
       setEditing(false);
       setConfirming(false);

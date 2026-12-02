@@ -727,6 +727,15 @@ it('logs practice sessions and revokes past practice records in PracticeLogModal
 
   // Manual entry remains date-aware and creates exactly one practice.
   assert.ok(screen.getByText(/#1 Two Sum/));
+  const zone = screen.getByLabelText(/Source timezone/);
+  const clock = screen.getByLabelText('Practiced at') as HTMLInputElement;
+  const initialWallTime = clock.value;
+  fireEvent.change(zone, { target: { value: 'America/' } });
+  assert.equal(clock.value, initialWallTime);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save record' })); });
+  assert.equal(createCalls.mock.callCount(), 0);
+  assert.match(screen.getByRole('alert').textContent!, /valid IANA time zone/);
+  fireEvent.change(zone, { target: { value: 'America/New_York' } });
   fireEvent.change(screen.getByLabelText('Time precision'), { target: { value: 'date' } });
   fireEvent.change(screen.getByLabelText('Notes (optional)'), { target: { value: 'Solved with Map in O(N)' } });
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save record' })); });
@@ -734,6 +743,7 @@ it('logs practice sessions and revokes past practice records in PracticeLogModal
   const createArg = createCalls.mock.calls[0].arguments[0];
   assert.equal(createArg.questionFrontendId, '1');
   assert.equal(createArg.timePrecision, 'date');
+  assert.equal(createArg.sourceTimezone, 'America/New_York');
   assert.equal(createArg.notes, 'Solved with Map in O(N)');
   assert.ok(createArg.operationId);
   cleanup();
@@ -861,8 +871,97 @@ it('formats raw text, reviews preview diff with conflict override, and commits i
   assert.equal(mockCommit.mock.callCount(), 0);
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Confirm import' })); });
   assert.equal(mockCommit.mock.callCount(), 1);
-  assert.deepEqual(mockCommit.mock.calls[0].arguments, ['prev-progress-1', ['1']]);
+  assert.deepEqual(mockCommit.mock.calls[0].arguments, ['prev-progress-1', undefined, [0]]);
   assert.match(screen.getByRole('status').textContent!, /Progress imported/);
+});
+
+it('switches between contradictory observations and commits only the chosen row', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { CatalogStore } = await import('../packages/database/src/store.ts');
+  const db = new DatabaseSync(':memory:');
+  const store = new CatalogStore(db, { skipBackup: true });
+  t.after(() => db.close());
+  await store.importJsonl(JSON.stringify({ id: '8', title: 'Fixture', difficulty: 'Easy' }));
+  mock.method(api, 'getProgressImportHistory', async () => ({ total: 0, items: [] }));
+  mock.method(api, 'getProgressSnapshots', async () => ({ total: 0, page: 1, limit: 20, items: [] }));
+  mock.method(api, 'getProgressImportStatus', async () => ({ configured: true, model: 'fixture' }));
+  mock.method(api, 'formatWithGemini', async () => ({ candidates: [1, 2].map(submissions => ({
+    frontendId: '8', lastResult: 'Accepted', lastSubmitted: '2026-03-12', submissions,
+  })), unparsedSnippets: [], model: 'fixture' }));
+  let preview!: ReturnType<typeof store.previewProgressImport>;
+  mock.method(api, 'previewProgressImport', async (candidates: Parameters<typeof api.previewProgressImport>[0]) =>
+    (preview = store.previewProgressImport({ candidates })));
+  mock.method(api, 'commitProgressImport', (...[id, frontendIds, indexes]: Parameters<typeof api.commitProgressImport>) =>
+    store.commitProgressImport(id, preview, frontendIds, indexes));
+  await act(async () => { render(<ProgressWorkbench lang="en" />); });
+  fireEvent.change(screen.getByLabelText('Progress content'), { target: { value: 'Two observations of problem 8' } });
+  for (const label of ['Organize content', 'Generate preview']) {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: label })); });
+  }
+  const [one, two] = screen.getAllByRole('checkbox') as HTMLInputElement[];
+  fireEvent.click(one);
+  assert.deepEqual([one.checked, two.checked], [true, false]);
+  fireEvent.click(two);
+  assert.deepEqual([one.checked, two.checked], [false, true]);
+  for (const label of ['Continue to confirmation', 'Confirm import']) {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: label })); });
+  }
+  assert.equal(store.getProgressSnapshot('8')?.totalSubmissions, 2);
+  assert.equal(store.getProgressImportResult(preview.previewId)?.insertedCount, 1);
+});
+
+it('retains pasted text and ignores stale provider status after returning from Settings', async () => {
+  const { RetainedView, useWorkspace } = await import('../apps/web/src/workspace.tsx');
+  const first = deferred<Awaited<ReturnType<typeof api.getProgressImportStatus>>>();
+  const status = mock.method(api, 'getProgressImportStatus', async () => first.promise);
+  mock.method(api, 'getProgressImportHistory', async () => ({ total: 0, items: [] }));
+  mock.method(api, 'getProgressSnapshots', async () => ({ total: 0, page: 1, limit: 20, items: [] }));
+  function Harness({ hidden, revision }: { hidden: boolean; revision: number }) {
+    const workspace = useWorkspace();
+    return <WorkspaceContext.Provider value={{ ...workspace, revision }}>
+      <RetainedView hidden={hidden}><ProgressWorkbench lang="en" /></RetainedView>
+    </WorkspaceContext.Provider>;
+  }
+  const ui = render(<Harness hidden={false} revision={0} />);
+  fireEvent.change(screen.getByLabelText('Progress content'), { target: { value: 'Fixture progress' } });
+  ui.rerender(<Harness hidden revision={1} />);
+  status.mock.mockImplementation(async () => ({ configured: true, provider: 'deepseek', model: 'fixture', fallbackModels: [] }));
+  await act(async () => { ui.rerender(<Harness hidden={false} revision={1} />); });
+  await act(async () => { first.resolve({ configured: false, model: 'fixture' }); });
+  assert.equal((screen.getByLabelText('Progress content') as HTMLTextAreaElement).value, 'Fixture progress');
+  assert.equal((screen.getByRole('button', { name: 'Organize content' }) as HTMLButtonElement).disabled, false);
+  assert.ok(screen.getByText(/DeepSeek only organizes/));
+});
+
+it('shows the selected migration filename and ignores superseded reads and cancellations', async () => {
+  const { DataSection } = await import('../apps/web/src/components/settings/DataSection.tsx');
+  const { useBundleRestore } = await import('../apps/web/src/components/settings/useBundleRestore.ts');
+  function Harness() { return <DataSection lang="en" bundle={useBundleRestore('en')} />; }
+  const pending = new Map<string, FileReader>();
+  mock.method(FileReader.prototype, 'readAsText', function(this: FileReader, file: File) { pending.set(file.name, this); });
+  const restore = mock.method(api, 'importBundle', async () => { throw new Error('Synthetic restore failure'); });
+  const ui = render(<Harness />);
+  const input = ui.container.querySelector('input[type=file]')!;
+  function select(name: string) { fireEvent.change(input, { target: { files: [new window.File([], name)] } }); }
+  function finish(name: string, exportedAt: number) {
+    const reader = pending.get(name)!;
+    Object.defineProperty(reader, 'result', { value: JSON.stringify({
+      format: 'leetcode-tracker-snapshot', version: 1, exportedAt, settings: {}, strategies: [],
+      strategyVersions: [], weekdayAssignments: [], practiceRecords: [], problemNotes: [], progressSnapshots: [], dailyPlans: [],
+    }) });
+    reader.dispatchEvent(new window.Event('load'));
+  }
+  select('cancelled.json');
+  fireEvent(input, new window.Event('cancel'));
+  await act(async () => finish('cancelled.json', 1));
+  assert.equal(screen.queryByRole('alertdialog'), null);
+  select('other.json');
+  select('chosen.json');
+  await act(async () => { finish('chosen.json', 3); finish('other.json', 2); });
+  assert.ok(within(screen.getByRole('alertdialog')).getByText('chosen.json'));
+  assert.equal(restore.mock.callCount(), 0);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Confirm & Restore' })); });
+  assert.equal((restore.mock.calls[0].arguments[0] as { exportedAt: number }).exportedAt, 3);
 });
 
 it('persists a timezone as soon as one is picked in SettingsView', async () => {

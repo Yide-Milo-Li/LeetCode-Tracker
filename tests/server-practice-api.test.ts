@@ -184,6 +184,104 @@ describe('Practice & Progress API Endpoints', () => {
   });
 
   describe('Progress Snapshots Endpoints', () => {
+    it('uses catalog identities through correction, revocation and reactivation of a colliding display number', async t => {
+      const { store, app, db } = await setupTestApp();
+      t.after(async () => { await app.close(); db.close(); });
+      await store.importJsonl([
+        { id: '47', questionId: '314', title: 'First fixture', difficulty: 'Easy' },
+        { id: '314', questionId: '927', title: 'Second fixture', difficulty: 'Easy' },
+      ].map(problem => JSON.stringify(problem)).join('\n'));
+      const observation = (frontendId: string, lastResult = 'Accepted') => ({
+        frontendId, lastSubmitted: '2026-04-11', lastResult, submissions: 3,
+      });
+      async function preview(...candidates: ReturnType<typeof observation>[]) {
+        const response = await app.inject({ method: 'POST', url: '/api/v1/progress-imports/preview', payload: { candidates } });
+        assert.equal(response.statusCode, 200, response.body);
+        return response.json();
+      }
+      const commit = (previewId: string) => app.inject({ method: 'POST', url: '/api/v1/progress-imports', payload: { previewId } });
+      const path = '/api/v1/progress-snapshots/314';
+      assert.equal((await commit((await preview(observation('314'))).previewId)).json().insertedCount, 1);
+      assert.equal((await app.inject(path)).statusCode, 404);
+      assert.equal((await app.inject(path + '?by=frontendId')).json().questionId, '927');
+      assert.equal((await commit((await preview(observation('47'))).previewId)).json().insertedCount, 1);
+      const corrected = await app.inject({ method: 'PATCH', url: path + '?by=id', payload: { totalSubmissions: 6 } });
+      assert.equal(corrected.json().questionFrontendId, '47');
+      const revoked = await app.inject({ method: 'DELETE', url: path, payload: { reason: 'Wrong source' } });
+      assert.equal(revoked.json().version, 3);
+      const next = await preview(observation('47', 'Wrong Answer'), observation('2'));
+      assert.deepEqual([next.insertCount, next.updateCount], [1, 1]);
+      const [first, replay] = await Promise.all([commit(next.previewId), commit(next.previewId)]);
+      assert.equal(first.statusCode, 200, first.body);
+      assert.deepEqual(replay.json(), first.json());
+      assert.deepEqual([first.json().insertedCount, first.json().updatedCount], [1, 1]);
+      const current = (await app.inject(path)).json();
+      assert.deepEqual([current.status, current.version, current.hasAccepted], ['active', 4, false]);
+      assert.equal((await app.inject(path + '?by=frontendId')).json().version, 1);
+      const history = (await app.inject(path + '/history?by=id')).json().items;
+      assert.deepEqual(history.map((row: { version: number; status: string; totalSubmissions: number }) =>
+        [row.version, row.status, row.totalSubmissions]), [[4, 'active', 3], [3, 'revoked', 6], [2, 'active', 6], [1, 'active', 3]]);
+      assert.equal(history[0].importId, next.previewId);
+      assert.equal(history[0].reason, 'import_reactivation');
+      assert.deepEqual(db.prepare('SELECT version FROM snapshot_successes WHERE question_id=?').all('314'), []);
+    });
+
+    it('requires one preview row per contradictory problem and applies its actual change once', async t => {
+      const { store, app, db } = await setupTestApp();
+      t.after(async () => { await app.close(); db.close(); });
+      const observed = { frontendId: '1', lastSubmitted: '2026-04-10', lastResult: 'Accepted', submissions: 2 };
+      const newer = { ...observed, lastSubmitted: '2026-04-11', lastResult: 'Wrong Answer', submissions: 3 };
+      const payload = { candidates: [observed, { ...observed, frontendId: '2' }, observed, newer] };
+      const prepare = () => app.inject({ method: 'POST', url: '/api/v1/progress-imports/preview', payload });
+      let batch = (await prepare()).json();
+      const commit = (decisions: object) => app.inject({
+        method: 'POST', url: '/api/v1/progress-imports', payload: { previewId: batch.previewId, ...decisions },
+      });
+      const choices = batch.items.flatMap((row: { action: string }, index: number) => row.action === 'conflict' ? [index] : []);
+      assert.deepEqual([choices.length, batch.duplicateCount], [2, 1]);
+      for (const decision of [{ confirmedFrontendIds: ['1'] }, { confirmedItemIndexes: choices }, { confirmedItemIndexes: [99] }]) {
+        assert.equal((await commit(decision)).json().error, 'INVALID_SELECTION');
+        assert.equal(store.queryProgressSnapshots().total, 0);
+      }
+      assert.equal((await commit({ confirmedItemIndexes: [choices[0]] })).json().insertedCount, 2);
+      batch = (await prepare()).json();
+      const changed = (await commit({ confirmedItemIndexes: [choices[1]] })).json();
+      assert.deepEqual([changed.updatedCount, changed.unchangedCount], [1, 1]);
+      const current = store.getProgressSnapshot('q1')!;
+      assert.deepEqual([current.version, current.totalSubmissions, current.lastResult, current.hasAccepted], [2, 3, 'Wrong Answer', true]);
+      batch = (await prepare()).json();
+      assert.equal((await commit({ confirmedItemIndexes: [choices[1]] })).json().unchangedCount, 2);
+      assert.equal(store.getProgressSnapshotHistory('q1').length, 2);
+    });
+
+    it('exports the same scoped problems and active success evidence across Markdown and Notion', async t => {
+      const { store, app, db } = await setupTestApp();
+      t.after(async () => { await app.close(); db.close(); });
+      const note = 'Unattempted problem with a saved explanation.';
+      await store.upsertProblemNote('3', note);
+      for (const [lastResult, submissions] of [['Accepted', 1], ['Wrong Answer', 2]] as const) {
+        const preview = store.previewProgressImport({ candidates: [{ frontendId: '1', lastResult, submissions, lastSubmitted: '2026-04-11' }] });
+        await store.commitProgressImport(preview.previewId, preview);
+      }
+      const files = store.generateKnowledgeFiles('practiced', 'en');
+      const md = files.find(file => file.name.startsWith('problems/'))!.content;
+      const direct = await app.inject('/api/v1/export/markdown/1?lang=en');
+      assert.equal(direct.statusCode, 200);
+      assert.equal(md, direct.body);
+      assert.match(md, /^status: Solved$/m);
+      assert.match(md, /^total_practices: 0$/m);
+      assert.doesNotMatch(md, /Practice Timeline/);
+      assert.match(files.find(file => file.name.endsWith('summary.csv'))!.content, /Solved/);
+      assert.equal((await app.inject('/api/v1/export/notion-csv?table=summary&scope=practiced')).body,
+        files.find(file => file.name.endsWith('summary.csv'))!.content);
+      assert.ok((await app.inject('/api/v1/export/notion-csv?table=summary')).body.includes(note));
+      assert.equal(files.some(file => file.content.includes(note)), false);
+      assert.ok(store.generateKnowledgeFiles('all', 'en').some(file => file.content.includes(note)));
+      await store.revokeProgressSnapshot('q1');
+      assert.match((await app.inject('/api/v1/export/markdown/1?lang=zh')).body, /^status: Not Started$/m);
+      assert.equal(store.generateKnowledgeFiles('practiced').some(file => file.name.startsWith('problems/')), false);
+    });
+
     it('queries, updates, inspects history, and revokes progress snapshots', async () => {
       const { store, app } = await setupTestApp();
 
@@ -465,7 +563,7 @@ describe('Practice & Progress API Endpoints', () => {
       assert.equal(conflictPreview.conflictCount, 1);
       assert.equal(conflictPreview.items[0].action, 'conflict');
 
-      // Step 4: Attempt to commit without confirming conflicts -> 500 error (cannot commit with 0 valid committable records)
+      // The client can correct an empty selection and retry the same preview.
       const failCommitRes = await app.inject({
         method: 'POST',
         url: '/api/v1/progress-imports',
@@ -473,9 +571,9 @@ describe('Practice & Progress API Endpoints', () => {
           previewId: conflictPreview.previewId,
         },
       });
-      assert.equal(failCommitRes.statusCode, 500);
+      assert.equal(failCommitRes.statusCode, 400);
       const failBody = JSON.parse(failCommitRes.payload);
-      assert.equal(failBody.error, 'STORAGE_ERROR');
+      assert.equal(failBody.error, 'INVALID_SELECTION');
       assert.ok(failBody.message.includes('no valid committable records'));
 
       // Step 5: Commit with confirmedFrontendIds: ['1'] -> Success

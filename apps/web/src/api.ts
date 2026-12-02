@@ -347,6 +347,11 @@ const practiceApi = {
 // ==========================================
 // Progress Snapshots & Ingestion API
 // ==========================================
+type SnapshotIdKind = 'id' | 'frontendId';
+function snapshotPath(value: string, by?: SnapshotIdKind, history = false): string {
+  return `/progress-snapshots/${encodeURIComponent(value)}${history ? '/history' : ''}${by ? `?by=${by}` : ''}`;
+}
+
 const progressApi = {
   getProgressSnapshots(page = 1, limit = 50, status?: 'active' | 'revoked'): Promise<{ total: number; page: number; limit: number; items: ProgressSnapshot[] }> {
     const params = new URLSearchParams({ page: String(page), limit: String(limit) });
@@ -354,26 +359,26 @@ const progressApi = {
     return request(`/progress-snapshots?${params.toString()}`);
   },
 
-  getProgressSnapshot(id: string): Promise<ProgressSnapshot> {
-    return request<ProgressSnapshot>(`/progress-snapshots/${id}`);
+  getProgressSnapshot(id: string, by?: SnapshotIdKind): Promise<ProgressSnapshot> {
+    return request<ProgressSnapshot>(snapshotPath(id, by));
   },
 
-  updateProgressSnapshot(id: string, input: UpdateProgressSnapshotInput): Promise<ProgressSnapshot> {
-    return request<ProgressSnapshot>(`/progress-snapshots/${id}`, {
+  updateProgressSnapshot(id: string, input: UpdateProgressSnapshotInput, by?: SnapshotIdKind): Promise<ProgressSnapshot> {
+    return request<ProgressSnapshot>(snapshotPath(id, by), {
       method: 'PATCH',
       body: JSON.stringify(input),
     });
   },
 
-  revokeProgressSnapshot(id: string, reason?: string): Promise<ProgressSnapshot> {
-    return request<ProgressSnapshot>(`/progress-snapshots/${id}`, {
+  revokeProgressSnapshot(id: string, reason?: string, by?: SnapshotIdKind): Promise<ProgressSnapshot> {
+    return request<ProgressSnapshot>(snapshotPath(id, by), {
       method: 'DELETE',
       body: JSON.stringify({ reason }),
     });
   },
 
-  getProgressSnapshotHistory(id: string): Promise<{ items: ProgressSnapshotHistory[] }> {
-    return request<{ items: ProgressSnapshotHistory[] }>(`/progress-snapshots/${id}/history`);
+  getProgressSnapshotHistory(id: string, by?: SnapshotIdKind): Promise<{ items: ProgressSnapshotHistory[] }> {
+    return request<{ items: ProgressSnapshotHistory[] }>(snapshotPath(id, by, true));
   },
 
   getProgressImportStatus(): Promise<GeminiStatus> {
@@ -399,10 +404,10 @@ const progressApi = {
     });
   },
 
-  commitProgressImport(previewId: string, confirmedFrontendIds?: string[]): Promise<ProgressImportSummary> {
+  commitProgressImport(previewId: string, confirmedFrontendIds?: string[], confirmedItemIndexes?: number[]): Promise<ProgressImportSummary> {
     return request<ProgressImportSummary>('/progress-imports', {
       method: 'POST',
-      body: JSON.stringify({ previewId, confirmedFrontendIds }),
+      body: JSON.stringify({ previewId, confirmedFrontendIds, confirmedItemIndexes }),
     });
   },
 

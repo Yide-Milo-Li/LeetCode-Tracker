@@ -266,7 +266,10 @@ export type ProgressImportPreviewRequest = z.infer<typeof progressImportPreviewR
 /** Request payload to commit an active progress import preview. */
 export const progressImportCommitRequestSchema = z.object({
   previewId: nonBlank(100),
+  /** Older clients authorize a single, unambiguous conflict by problem number. */
   confirmedFrontendIds: z.array(z.string()).optional(),
+  /** Zero-based positions in this immutable preview's items, at most one conflict per problem. */
+  confirmedItemIndexes: z.array(z.number().int().nonnegative()).max(1000).optional(),
 });
 
 export type ProgressImportCommitRequest = z.infer<typeof progressImportCommitRequestSchema>;

@@ -130,7 +130,11 @@ Today's immediate completion saves the actual timestamp first; the optional meta
   - `ambiguous_time`: A date or local time cannot be resolved without additional information.
   - `intra_batch_contradiction`: Contradictory items for the same problem within one batch.
   - `unmatched_problem`: Problem frontend ID or title not matched in catalog.
-- **Conflict Confirmation**: Conflicted records require explicit confirmation via `confirmedFrontendIds` before commit. Unconfirmed conflicts are safely skipped.
+- A commit can send `confirmedItemIndexes`, the zero-based positions in the original preview's `items` array. Choose at most one conflicting observation per problem. Older clients can still use `confirmedFrontendIds` for a single unambiguous conflict. An ambiguous or empty selection returns HTTP 400 with `INVALID_SELECTION` and leaves the preview available for correction. Unselected conflicts are skipped when other rows are eligible.
+- Snapshot detail, correction, revocation and history accept `?by=id` for the internal catalog key or `?by=frontendId` for the displayed number. The snapshot list supplies the internal key. When a client omits `by`, an existing internal catalog key takes precedence, even if that problem has no snapshot.
+- Reimporting a revoked observation updates the original snapshot, starts a new active version and records the import ID in its history. Prior audit rows remain available. Repeating a completed batch with its preview ID returns the saved counts.
+
+Markdown and Notion summaries include active snapshot success evidence when determining the solved status. Manual practice counts and timelines continue to count manual records. The practiced-only export includes problems with an active practice record or snapshot in both Markdown and the bundled CSVs. The standalone Notion CSV endpoint accepts the same `scope=practiced` query and defaults to `all`.
 
 ---
 

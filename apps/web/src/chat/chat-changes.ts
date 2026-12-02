@@ -14,7 +14,7 @@ import type { Language } from '../i18n.ts';
  * that was taken back.
  */
 export interface ChatChange extends ChatActionProposal {
-  state: 'pending' | 'applying' | 'applied' | 'undoing' | 'undone' | 'dismissed' | 'failed';
+  state: 'pending' | 'applying' | 'unconfirmed' | 'applied' | 'undoing' | 'undone' | 'dismissed' | 'failed';
   /** Why the confirmation, or the undo of an applied change, was refused. */
   error?: { code: string; message: string };
   /** The user changed the proposed values before confirming. */
@@ -30,6 +30,30 @@ export interface ChatChange extends ChatActionProposal {
 
 /** A proposal that needs no decision any more. */
 export const isDecided = (change: ChatChange) => change.state === 'applied' || change.state === 'undoing' || change.state === 'undone' || change.state === 'dismissed';
+
+/** These operations must retain their original card and arguments across a restart. */
+export const needsReceipt = (change: ChatChange) =>
+  change.state === 'applying' || change.state === 'unconfirmed' || change.state === 'undoing';
+
+// Validation, optimistic concurrency and preflight failures from the four chat write tools.
+// Storage, IPC, network and unrecognized failures can occur after a write.
+const actionRefusals = new Set([
+  'CHAT_HISTORY_SAVE_FAILED', 'INVALID_CHAT_ACTION', 'CHAT_ACTION_UNKNOWN', 'PROFILE_BUSY',
+  'INVALID_INPUT', 'INVALID_REQUEST', 'TIMEZONE_REQUIRED', 'PROBLEM_NOT_FOUND',
+  'NOTE_CHANGED', 'NOTE_TOO_LARGE', 'SECTION_AMBIGUOUS',
+  'FAVORITE_PROBLEM_NOT_FOUND', 'FAVORITE_FOLDER_NOT_FOUND', 'FAVORITE_FOLDER_NAME_TAKEN', 'STALE_FAVORITE_FOLDER',
+  'GOAL_LIST_NOT_FOUND', 'GOAL_UNKNOWN_PROBLEM',
+]);
+
+/** Older cards saved the application error code without the HTTP status. */
+export function isChatActionRefusal(code?: string): boolean {
+  return actionRefusals.has(code ?? '');
+}
+
+/** The practice tool durably binds a batch's operation ID to its payload. Other writes need manual inspection after a lost receipt. */
+export function canReconcilePractice(change: ChatChange): boolean {
+  return change.name === 'tracker_create_practices' && typeof change.args.operationId === 'string' && Boolean(change.args.operationId.trim());
+}
 
 /** One attempt of a practice proposal, as the edit form shows it. */
 export interface AttemptDraft {
@@ -180,6 +204,7 @@ export function describeChange(change: ChatActionProposal, lang: Language, zone:
  */
 export function changeStatusNote(change: ChatChange): string {
   if (change.state === 'applying') return `[Proposed change ${change.name}: confirmed, application in progress]`;
+  if (change.state === 'unconfirmed') return `[Proposed change ${change.name}: the user confirmed it, but the outcome is unknown. Check the tracker before repeating it.]`;
   if (change.state === 'undoing') return `[Change ${change.name}: applied, undo in progress]`;
   if (change.automatic) {
     const outcome = change.state === 'undone' ? 'applied automatically, then undone by the user' : 'applied automatically';

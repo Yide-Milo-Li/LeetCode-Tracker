@@ -99,7 +99,7 @@ Historical records use the same evidence rules as all other practice; they do no
 
 **Import problems** accepts UTF-8 JSONL through upload/drop or paste. Preview shows valid records, differences, duplicates and line errors. Confirm imports the valid subset atomically. The result retains error details, and import history is paginated. Changing input invalidates an earlier preview; an unconfirmed submission keeps its preview frozen for retry.
 
-**Import progress** accepts pasted progress text. The selected AI provider supplies editable candidates, while the local server matches problems and validates meaning and time. Review differences, confirm each eligible conflict separately, then confirm the batch. Unmatched, contradictory or ambiguous records cannot be authorized into valid data merely by checking a box. Incoming snapshot totals replace stored totals rather than accumulating synthetic submissions.
+**Import progress** accepts pasted progress text. The selected AI provider supplies editable candidates, while the local server matches problems and validates meaning and time. Review differences and choose at most one observation for each problem with conflicting rows. You can skip a problem by leaving its conflicts unselected. Confirming the batch replaces the selected snapshots with the incoming totals. Returning from AI Settings refreshes the provider status and keeps your pasted text.
 
 The current snapshot browser and both import histories are collapsed by default below their import flows. Expand the labelled disclosure to browse them. Snapshot details expose correction, explicit revocation and version audit. These are user-imported observations, not automatic platform synchronization or a real submission history.
 

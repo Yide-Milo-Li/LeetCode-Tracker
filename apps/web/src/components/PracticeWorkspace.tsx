@@ -59,7 +59,7 @@ export function PracticeWorkspace({
         ids.filter((id) => id.startsWith('manual:')).map((id) => api.getPracticeRecord(id.slice(7))),
       ),
       ids.some((id) => id.startsWith('snapshot:'))
-        ? api.getProgressSnapshotHistory(request.item.problem.questionId)
+        ? api.getProgressSnapshotHistory(request.item.problem.questionId, 'id')
         : Promise.resolve({ items: [] as ProgressSnapshotHistory[] }),
     ])
       .then(([manual, history]) => {

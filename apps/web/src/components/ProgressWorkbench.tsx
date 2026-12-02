@@ -10,7 +10,7 @@ import {
 } from '../api.ts';
 import { formatPlanSource, type Language } from '../i18n.ts';
 import { localizeApiError } from '../error-i18n.ts';
-import { useWorkspace } from '../workspace.tsx';
+import { useWorkspace, ViewVisible } from '../workspace.tsx';
 import { Feedback, Field, PageHeader } from './ui.tsx';
 import { SnapshotBrowser } from './SnapshotBrowser.tsx';
 import { ImportResult, ImportHistory } from './ProgressImportHistory.tsx';
@@ -20,6 +20,7 @@ import { ProgressPreviewSection } from './ProgressPreviewSection.tsx';
 export function ProgressWorkbench({ lang }: { lang: Language }) {
   const zh = lang === 'zh';
   const workspace = useWorkspace();
+  const visible = React.useContext(ViewVisible);
   const [step, setStep] = useState(0);
   const [raw, setRaw] = useState('');
   const [year, setYear] = useState(String(new Date().getFullYear()));
@@ -27,30 +28,34 @@ export function ProgressWorkbench({ lang }: { lang: Language }) {
   const [candidates, setCandidates] = useState<ProgressCandidateInput[]>([]);
   const [unparsed, setUnparsed] = useState<string[]>([]);
   const [preview, setPreview] = useState<ProgressImportPreview | null>(null);
-  const [confirmed, setConfirmed] = useState<Set<string>>(new Set());
+  const [confirmed, setConfirmed] = useState<Map<string, number>>(new Map());
   const [result, setResult] = useState<ProgressImportSummary | null>(null);
   const [status, setStatus] = useState<GeminiStatus | null>(null);
   const [busy, setBusy] = useState<'format' | 'preview' | 'commit' | null>(null);
   const [error, setError] = useState('');
   const generation = useRef(0);
   const commitLock = useRef(false);
-  const commitIntent = useRef<{ id: string; confirmed: string[] } | null>(null);
+  const commitIntent = useRef<{ id: string; itemIndexes: number[] } | null>(null);
   const [uncertain, setUncertain] = useState(false);
+  const [statusError, setStatusError] = useState('');
   useEffect(() => {
+    if (!visible) return;
     let active = true;
+    setStatus(null);
+    setStatusError('');
     api
       .getProgressImportStatus()
       .then((value) => {
         if (active) setStatus(value);
       })
       .catch((err) => {
-        if (active) setError(localizeApiError(err, lang));
+        if (active) setStatusError(localizeApiError(err, lang));
       });
     return () => {
       active = false;
-      generation.current++;
     };
-  }, []);
+  }, [visible, workspace.revision, lang]);
+  useEffect(() => () => { generation.current++; }, []);
   const frozen = busy === 'commit' || uncertain;
   const steps = zh
     ? ['粘贴内容', '整理与预览', '处理冲突', '确认导入', '查看结果']
@@ -60,7 +65,7 @@ export function ProgressWorkbench({ lang }: { lang: Language }) {
     if (frozen) return;
     generation.current++;
     setPreview(null);
-    setConfirmed(new Set());
+    setConfirmed(new Map());
     setBusy(null);
     setError('');
     commitIntent.current = null;
@@ -116,12 +121,12 @@ export function ProgressWorkbench({ lang }: { lang: Language }) {
       setPreview(null);
       return;
     }
-    commitIntent.current ??= { id: preview.previewId, confirmed: [...confirmed] };
+    commitIntent.current ??= { id: preview.previewId, itemIndexes: [...confirmed.values()] };
     commitLock.current = true;
     setBusy('commit');
     setError('');
     try {
-      const data = await api.commitProgressImport(commitIntent.current.id, commitIntent.current.confirmed);
+      const data = await api.commitProgressImport(commitIntent.current.id, undefined, commitIntent.current.itemIndexes);
       setResult(data);
       setStep(4);
       setUncertain(false);
@@ -129,6 +134,12 @@ export function ProgressWorkbench({ lang }: { lang: Language }) {
       workspace.notifyMutation();
     } catch (err) {
       setError(localizeApiError(err, lang));
+      if (err instanceof ApiError && err.code === 'INVALID_SELECTION') {
+        commitIntent.current = null;
+        setUncertain(false);
+        setStep(2);
+        return;
+      }
       const stale =
         (err instanceof ApiError && ['PREVIEW_EXPIRED', 'PREVIEW_NOT_FOUND', 'DATABASE_CHANGED'].includes(err.code)) ||
         /expired|stale|revision|not found/i.test(String((err as Error).message));
@@ -136,7 +147,7 @@ export function ProgressWorkbench({ lang }: { lang: Language }) {
       if (stale) {
         commitIntent.current = null;
         setPreview(null);
-        setConfirmed(new Set());
+        setConfirmed(new Map());
         setStep(1);
       }
     } finally {
@@ -144,10 +155,6 @@ export function ProgressWorkbench({ lang }: { lang: Language }) {
       setBusy(null);
     }
   }
-  const eligible =
-    preview?.items.filter(
-      (item) => item.allowedToCommit || (item.action === 'conflict' && confirmed.has(item.frontendId)),
-    ).length ?? 0;
   return (
     <div className="import-workspace">
       <PageHeader
@@ -167,6 +174,7 @@ export function ProgressWorkbench({ lang }: { lang: Language }) {
         ))}
       </ol>
       {error && <Feedback>{error}</Feedback>}
+      {step === 0 && statusError && <Feedback>{statusError}</Feedback>}
       {uncertain && (
         <Feedback tone="warning">
           {zh
@@ -398,7 +406,7 @@ export function ProgressWorkbench({ lang }: { lang: Language }) {
             <p className="coverage-note">
               {zh ? '本次保留原值的未确认冲突：' : 'Unconfirmed conflicts kept unchanged: '}
               {
-                preview.items.filter((item) => item.action === 'conflict' && !confirmed.has(item.frontendId))
+                preview.items.filter((item, index) => item.action === 'conflict' && !item.allowedToCommit && confirmed.get(item.frontendId) !== index)
                   .length
               }
             </p>

@@ -1056,8 +1056,7 @@ export class DeviceSyncService {
   }
 
   /**
-   * Local base and dirty flag. Without a base, any catalog, practice or note data counts as
-   * local changes so a first receive never silently replaces an existing profile.
+   * Without a base, protect authored data, including schedules created before importing a catalog.
    */
   private localState(contentHash?: string): { baseId: string | null; dirty: boolean } {
     const baseId = this.setting(K.baseSnapshotId);
@@ -1065,8 +1064,10 @@ export class DeviceSyncService {
     if (!baseId || !baseHash) {
       const db = this.ctx.store.db;
       const row = db.prepare(
-        `SELECT (SELECT COUNT(*) FROM problems) + (SELECT COUNT(*) FROM practice_records) + (SELECT COUNT(*) FROM problem_notes)
-          + (SELECT COUNT(*) FROM catalog_meta WHERE key GLOB 'goal-list:v1:*' OR key GLOB 'favorite:v1:*') AS n`
+        `SELECT EXISTS (SELECT 1 FROM problems) OR EXISTS (SELECT 1 FROM practice_records)
+          OR EXISTS (SELECT 1 FROM problem_notes) OR EXISTS (SELECT 1 FROM strategies)
+          OR EXISTS (SELECT 1 FROM weekday_assignments) OR EXISTS (SELECT 1 FROM daily_plans)
+          OR EXISTS (SELECT 1 FROM catalog_meta WHERE key GLOB 'goal-list:v1:*' OR key GLOB 'favorite:v1:*') AS n`
       ).get() as { n: number };
       return { baseId: null, dirty: row.n > 0 };
     }

@@ -107,7 +107,10 @@ import {
 } from './practice-store.ts';
 
 // Progress snapshot exports
+export { ProgressImportError } from './progress-store.ts';
 import {
+  ProgressImportError,
+  selectProgressItems,
   getProgressSnapshot,
   queryProgressSnapshots,
   updateProgressSnapshotTransaction,
@@ -564,9 +567,14 @@ export class CatalogStore {
   // Progress Snapshot Methods
   // ==========================================
 
-  /** Retrieve progress snapshot for a problem. */
-  public getProgressSnapshot(questionIdOrFrontendId: string): ProgressSnapshot | null {
-    return getProgressSnapshot(this.db, questionIdOrFrontendId);
+  /** Older callers accept either ID. Resolve against the catalog, even when its canonical row has no snapshot. */
+  public getProgressSnapshot(value: string, by?: 'id' | 'frontendId'): ProgressSnapshot | null {
+    if (by === 'id') return getProgressSnapshot(this.db, value);
+    if (!by && this.db.prepare('SELECT 1 FROM problems WHERE question_id = ?').get(value)) {
+      return getProgressSnapshot(this.db, value);
+    }
+    const problem = this.db.prepare('SELECT question_id FROM problems WHERE frontend_question_id = ?').get(value);
+    return problem ? getProgressSnapshot(this.db, String(problem.question_id)) : null;
   }
 
   /** List progress snapshots. */
@@ -580,11 +588,12 @@ export class CatalogStore {
   /** Correct or manually update an existing progress snapshot. */
   public async updateProgressSnapshot(
     questionIdOrFrontendId: string,
-    input: UpdateProgressSnapshotInput
+    input: UpdateProgressSnapshotInput,
+    by?: 'id' | 'frontendId'
   ): Promise<ProgressSnapshot> {
-    return this.protectedWrite(() => {
-      const existing = this.getProgressSnapshot(questionIdOrFrontendId);
-      if (!existing) {
+    return this.protectedTransaction(() => {
+      const existing = this.getProgressSnapshot(questionIdOrFrontendId, by);
+      if (!existing || existing.status === 'revoked') {
         throw new Error(`Progress snapshot for problem '${questionIdOrFrontendId}' not found.`);
       }
 
@@ -598,17 +607,18 @@ export class CatalogStore {
         this.getSettings().timezone
       );
 
-      return this.getProgressSnapshot(existing.questionId)!;
+      return getProgressSnapshot(this.db, existing.questionId)!;
     });
   }
 
   /** Revoke a progress snapshot with an audit trail. */
   public async revokeProgressSnapshot(
     questionIdOrFrontendId: string,
-    reason = 'manual_revocation'
+    reason = 'manual_revocation',
+    by?: 'id' | 'frontendId'
   ): Promise<ProgressSnapshot> {
-    return this.protectedWrite(() => {
-      const existing = this.getProgressSnapshot(questionIdOrFrontendId);
+    return this.protectedTransaction(() => {
+      const existing = this.getProgressSnapshot(questionIdOrFrontendId, by);
       if (!existing || existing.status === 'revoked') {
         throw new Error(`Progress snapshot for problem '${questionIdOrFrontendId}' not found or already revoked.`);
       }
@@ -620,7 +630,7 @@ export class CatalogStore {
         () => (this.db.prepare("UPDATE catalog_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'practice_revision'").run(), this.getPracticeRevision())
       );
 
-      return this.getProgressSnapshot(existing.questionId)!;
+      return getProgressSnapshot(this.db, existing.questionId)!;
     });
   }
 
@@ -645,35 +655,20 @@ export class CatalogStore {
   public async commitProgressImport(
     previewId: string,
     preview: ProgressImportPreview,
-    confirmedFrontendIds?: string[]
+    confirmedFrontendIds: string[] = [],
+    confirmedItemIndexes: number[] = []
   ): Promise<ProgressImportSummary> {
     const run = this.writeQueue.then(async () => {
       const existingSummary = this.getProgressImportResult(previewId);
       if (existingSummary) return existingSummary;
 
-      if (
-        this.getCatalogRevision() !== preview.catalogRevision ||
-        this.getPracticeRevision() !== preview.practiceRevision
-      ) {
-        throw new Error(
-          'Database revision has changed since preview was generated. Please regenerate preview.'
-        );
-      }
-
-      const confirmedSet = new Set(confirmedFrontendIds ?? []);
-      const toCommit = preview.items.filter((item) => {
-        if (item.action === 'insert' || item.action === 'update' || item.action === 'unchanged') {
-          return true;
+      const checkRevisions = () => {
+        if (this.getCatalogRevision() !== preview.catalogRevision || this.getPracticeRevision() !== preview.practiceRevision) {
+          throw new ProgressImportError('DATABASE_CHANGED', 'Database revision has changed since preview was generated. Please regenerate preview.');
         }
-        if (item.action === 'conflict' && (item.allowedToCommit || confirmedSet.has(item.frontendId))) {
-          return true;
-        }
-        return false;
-      });
-
-      if (toCommit.length === 0) {
-        throw new Error('Cannot commit progress import with no valid committable records.');
-      }
+      };
+      checkRevisions();
+      const toCommit = selectProgressItems(preview, confirmedFrontendIds, confirmedItemIndexes);
 
       const hasMutations = toCommit.some((item) => item.action !== 'unchanged');
       if (this.backupManager && hasMutations) {
@@ -685,6 +680,7 @@ export class CatalogStore {
         previewId,
         preview,
         toCommit,
+        checkRevisions,
         (qId, ver, at, prec, res, zone, corr, n) =>
           this.recordSnapshotSuccess(qId, ver, at, prec, res, zone, corr, n),
         () => (this.db.prepare("UPDATE catalog_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'practice_revision'").run(), this.getPracticeRevision())
@@ -894,7 +890,7 @@ export class CatalogStore {
   }
 
   /** Generate Notion database CSV tables (problems summary and practice history). */
-  public generateNotionCsvs(): { problemsSummaryCsv: string; practiceHistoryCsv: string } {
-    return generateNotionCsvs(this.db);
+  public generateNotionCsvs(scope: 'all' | 'practiced' = 'all'): { problemsSummaryCsv: string; practiceHistoryCsv: string } {
+    return generateNotionCsvs(this.db, scope);
   }
 }

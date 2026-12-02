@@ -1294,8 +1294,9 @@ it('lets an answer finish in its own conversation while another one is shown', a
   assert.deepEqual(requests.map(request => request.context), [{ frontendId: '42' }, {}]);
   await waitFor(() => screen.getByRole('button', { name: 'Send' }));
 
-  // The first answer arrives where it was asked, and only then are the conversations stored.
-  assert.deepEqual(JSON.parse(storedJson()!).threads, []);
+  // Only the settled conversation is durable. The open stream still belongs to its original problem.
+  assert.deepEqual(Object.keys(loadChatState().threads), ['general']);
+  assert.deepEqual(loadChatState().threads.general.entries.map(entry => entry.content), ['Second', 'Quick answer']);
   await act(async () => { release(); });
   await act(async () => { setChatProblem({ ...rain }); });
   await openHistory();
@@ -1366,13 +1367,14 @@ it('stores conversations in the database, moves the ones the browser kept and le
   assert.equal(localStorage.getItem(LEGACY), null);
   assert.deepEqual(Object.keys(loadChatState(now).threads).sort(), ['general', 'problem:42']);
 
-  // When the service cannot be reached, the browser's copy is shown and kept for the next start.
+  // A failed read preserves the browser copy until the database can be reconciled.
   database.clear();
   localStorage.setItem(LEGACY, JSON.stringify({ threads: [thread('7', now)] }));
   readStored.mock.mockImplementationOnce(async () => { throw new Error('offline'); });
-  assert.deepEqual(Object.keys(await loadChatThreads(now)), ['problem:7']);
+  await assert.rejects(loadChatThreads(now), /offline/);
   assert.ok(localStorage.getItem(LEGACY));
   assert.equal(database.size, 0);
+  assert.deepEqual(Object.keys(await loadChatThreads(now)), ['problem:7']);
   localStorage.clear();
 
   // Idle conversations go after thirty days, and the least recently used beyond the cap.
@@ -1586,9 +1588,10 @@ it('shows a proposed change as a card and writes only when it is confirmed', asy
     { id: 'a', role: 'assistant', content: 'Confirm it.', state: 'done', changes: [{ ...practiceCard, state: 'applying' }, { id: 'broken', state: 'pending' }] },
   ] }] }));
   const restored = loadChatState().threads.general.entries[1].changes!;
-  assert.deepEqual(restored.map(change => [change.id, change.state]), [['p1', 'pending']]);
+  assert.deepEqual(restored.map(change => [change.id, change.state]), [['p1', 'unconfirmed']]);
+  assert.equal(restored[0].args.operationId, practiceCard.args.operationId);
   assert.deepEqual(requestTurns(loadChatState().threads.general.entries).at(-1),
-    { role: 'assistant', content: 'Confirm it.\n\n[Proposed change tracker_create_practices: not confirmed yet; nothing changed]' });
+    { role: 'assistant', content: 'Confirm it.\n\n[Proposed change tracker_create_practices: the user confirmed it, but the outcome is unknown. Check the tracker before repeating it.]' });
 });
 
 it('copies and regenerates an answer, keeps a draft, recalls the last question and resizes', async () => {
@@ -2086,6 +2089,124 @@ const field = () => screen.getByRole('textbox') as HTMLTextAreaElement;
 const type = (text: string) => act(async () => { fireEvent.change(field(), { target: { value: text } }); });
 const press = (key: string) => act(async () => { fireEvent.keyDown(field(), { key }); });
 
+it('keeps the draft and waits for an explicit send after a history read fails', async () => {
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'm' }));
+  const previous: ChatEntry[] = [{ id: 'earlier', role: 'user', content: 'Earlier question', state: 'done' }];
+  saveChatState({ current: GENERAL_THREAD, threads: { general: { ...GENERAL_THREAD, usedAt: Date.now(), entries: previous } } });
+  let failRead!: (reason: Error) => void;
+  readStored.mock.mockImplementationOnce(() => new Promise((_resolve, reject) => { failRead = reject; }));
+  const calls = serveChat(reply('Continued answer'));
+  await openPanel();
+  await ask('Continue the previous question');
+  await act(async () => { failRead(new Error('History offline')); });
+  assert.equal(calls.length, 0);
+  assert.deepEqual(loadChatState().threads.general.entries, previous);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry loading history' })); });
+  await screen.findByText('Earlier question');
+  assert.equal(field().value, 'Continue the previous question');
+  assert.equal(calls.length, 0);
+  await press('Enter');
+  await screen.findByText('Continued answer');
+  assert.deepEqual(calls[0].messages.map(turn => turn.content), ['Earlier question', 'Continue the previous question']);
+  assert.equal(loadChatState().threads.general.entries.length, 3);
+});
+
+it('persists a confirmation before dispatch and retries the frozen practice after restart', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { CatalogStore } = await import('../packages/database/src/store.ts');
+  const { buildApp } = await import('../apps/server/src/app.ts');
+  const db = new DatabaseSync(':memory:');
+  const store = new CatalogStore(db, { skipBackup: true });
+  const app = await buildApp({ store, disableStatic: true });
+  t.after(async () => { await app.close(); db.close(); });
+  await store.importJsonl(JSON.stringify({ id: '1', title: 'Synthetic problem', difficulty: 'Easy' }));
+  await store.updateSettings({ timezone: 'UTC' });
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'm' }));
+  let dropReceipt = true;
+  const calls = mock.method(api, 'applyChatAction', async (payload: Parameters<typeof api.applyChatAction>[0]) => {
+    const thread = database.get('general') as ChatState['threads'][string];
+    const storedCard = thread.entries.at(-1)?.changes?.[0];
+    assert.equal(storedCard?.state, 'applying');
+    assert.deepEqual(storedCard.args, payload.args);
+    const receipt = await app.inject({ method: 'POST', url: '/api/v1/chat/actions', payload });
+    assert.equal(receipt.statusCode, 200, receipt.body);
+    if (dropReceipt) {
+      dropReceipt = false;
+      throw new Error('Synthetic lost response');
+    }
+    return receipt.json();
+  });
+  serveChat([{ type: 'action', action: practiceCard }, ...reply('Review this record')]);
+  await openPanel();
+  await ask('Save my practice');
+  const card = () => within(screen.getByRole('region', { name: 'Record an attempt' }));
+  await act(async () => { fireEvent.click(card().getByRole('button', { name: 'Edit' })); });
+  fireEvent.change(card().getByRole('spinbutton'), { target: { value: '33' } });
+  await act(async () => { fireEvent.click(card().getByRole('button', { name: 'Record' })); });
+  await screen.findByRole('button', { name: 'Retry original record' });
+  const records = () => store.queryPracticeRecords().items.map(row => [row.id, row.durationMinutes]);
+  const original = records();
+  assert.equal(original.length, 1);
+  assert.equal(original[0][1], 33);
+  cleanup();
+  await openPanel();
+  assert.equal(calls.mock.callCount(), 1);
+  assert.equal(screen.queryByRole('button', { name: 'Edit and ask again' }), null);
+  assert.deepEqual(card().getAllByRole('button').map(button => button.textContent), ['Retry original record']);
+  await act(async () => { fireEvent.click(card().getByRole('button', { name: 'Retry original record' })); });
+  await card().findByText('Recorded');
+  assert.deepEqual(calls.mock.calls[1].arguments, calls.mock.calls[0].arguments);
+  assert.deepEqual(records(), original);
+});
+
+it('checkpoints an older visible card and retains its unresolved attempt under both storage limits', async () => {
+  const entries: ChatEntry[] = Array.from({ length: 80 }, (_, n) => ({
+    id: String(n), role: n % 2 ? 'assistant' : 'user', content: 'Turn ' + n, state: 'done',
+  }));
+  entries[1].changes = [{ ...practiceCard, state: 'pending' }];
+  const thread = { ...GENERAL_THREAD, usedAt: Date.now(), entries };
+  saveChatState({ current: GENERAL_THREAD, threads: { general: thread } });
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'm' }));
+  const apply = mock.method(api, 'applyChatAction', async () => { throw new Error('Synthetic lost receipt'); });
+  serveChat(reply('Newest reply'));
+  await openPanel();
+  await ask('Another exchange');
+  await screen.findByText('Newest reply');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Record' })); });
+  await screen.findByRole('button', { name: 'Retry original record' });
+  assert.equal(apply.mock.callCount(), 1);
+  const stored = loadChatState().threads.general;
+  assert.equal(stored.entries.length, 80);
+  assert.equal(stored.entries[1].changes?.[0].state, 'unconfirmed');
+  const large = storedThread({ ...stored, entries: stored.entries.map((entry, i) =>
+    i < 2 ? entry : { ...entry, content: entry.content + 'x'.repeat(32_000) }) });
+  assert.ok(large.entries.length < stored.entries.length);
+  assert.ok(JSON.stringify(large.entries).length <= 1_800_000);
+  assert.deepEqual(large.entries.slice(0, 2), stored.entries.slice(0, 2));
+  assert.equal(large.entries.at(-1)?.id, stored.entries.at(-1)?.id);
+});
+
+it('keeps a refused goal change editable or dismissible and distinguishes older lost receipts', async () => {
+  const { isChatActionRefusal } = await import('../apps/web/src/chat/chat-changes.ts');
+  for (const code of ['GOAL_LIST_NOT_FOUND', 'STALE_FAVORITE_FOLDER', 'TIMEZONE_REQUIRED']) assert.ok(isChatActionRefusal(code));
+  for (const code of ['DESKTOP_IPC_ERROR', 'STORAGE_ERROR', 'MCP_QUERY_FAILED', 'CHAT_NETWORK']) assert.equal(isChatActionRefusal(code), false);
+  const goal: Proposal = { id: 'goal', name: 'tracker_add_to_goal_lists', args: { frontendIds: ['1'], listIds: ['missing'] },
+    labels: { problems: { '1': 'Fixture' }, lists: { missing: 'Old list' }, folders: {} } };
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'm' }));
+  mock.method(api, 'applyChatAction', async () => { throw new ApiError(409, 'GOAL_LIST_NOT_FOUND', 'GOAL_LIST_NOT_FOUND'); });
+  serveChat([{ type: 'action', action: goal }, ...reply('Review the list')]);
+  await openPanel();
+  await ask('Add this problem to my list');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Add' })); });
+  await screen.findByText('This list was deleted. Reload your lists.');
+  assert.ok(screen.getByRole('button', { name: 'Dismiss' }));
+  assert.ok(screen.getByRole('button', { name: 'Try again' }));
+  assert.equal(loadChatState().threads.general.entries[1].changes?.[0].state, 'failed');
+  const legacyCard = { ...practiceCard, state: 'failed', error: { code: 'CHAT_NETWORK', message: 'offline' } };
+  const restored = readThreads([{ ...GENERAL_THREAD, entries: [{ id: 'a', role: 'assistant', content: '', changes: [legacyCard] }] }], Date.now());
+  assert.equal(restored.general.entries[0].changes?.[0].state, 'unconfirmed');
+});
+
 it('tells a command from a question that starts with a slash, and filters by ID, name and keyword', () => {
   assert.equal(commandQuery('/'), '');
   assert.equal(commandQuery('/Hin'), 'hin');
@@ -2181,6 +2302,11 @@ it('edits the last question in place, replaces its answer and gives the earlier 
   await waitFor(() => assert.equal(screen.getAllByRole('button', { name: 'Edit and ask again' }).length, 1));
   assert.equal(screen.getAllByRole('button', { name: 'Copy question' }).length, 2);
   await type('for later');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Edit and ask again' })); });
+  await type('Unsent edit');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Close' })); });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Ask AI/ })); });
+  assert.equal(field().value, 'for later');
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Edit and ask again' })); });
   assert.equal(field().value, 'Waht is DP?');
   assert.ok(screen.getByText('Editing your last question. Sending replaces its answer.'));

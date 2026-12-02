@@ -8,8 +8,17 @@ import {
   updateProgressSnapshotSchema,
 } from '../../../contracts/src/practice.ts';
 import { LLMError } from '../types.ts';
+import { ProgressImportError } from '../../../database/src/store.ts';
 import type { ApplicationContext } from '../context.ts';
-import { fail, artifact } from '../errors.ts';
+import { fail } from '../errors.ts';
+
+type SnapshotParams = { id: string; by?: string };
+function snapshotSelector({ id, by }: SnapshotParams): { id: string; by?: 'id' | 'frontendId' } {
+  if (by !== undefined && by !== 'id' && by !== 'frontendId') {
+    return fail(400, { error: 'INVALID_REQUEST', message: 'Select a snapshot by id or frontendId.' });
+  }
+  return { id, by };
+}
 /** Create operations over the owning application's shared context. */
 export function createProgressOperations(context: ApplicationContext) {
   const { store, gemini, writeLock, activeProgressPreviews } = context;
@@ -25,9 +34,9 @@ export function createProgressOperations(context: ApplicationContext) {
   };
 
   /** snapshot: validates input and preserves existing business rules. */
-  const snapshot = async (input: unknown = {}, params: { id: string }) => {
-    const { id } = params as { id: string };
-    const snapshot = store.getProgressSnapshot(id);
+  const snapshot = async (input: unknown = {}, params: SnapshotParams) => {
+    const { id, by } = snapshotSelector(params);
+    const snapshot = store.getProgressSnapshot(id, by);
     if (!snapshot) {
       return fail(404, {
         error: 'SNAPSHOT_NOT_FOUND',
@@ -38,8 +47,8 @@ export function createProgressOperations(context: ApplicationContext) {
   };
 
   /** updateSnapshot: validates input and preserves existing business rules. */
-  const updateSnapshot = async (input: unknown = {}, params: { id: string }) => {
-    const { id } = params as { id: string };
+  const updateSnapshot = async (input: unknown = {}, params: SnapshotParams) => {
+    const { id, by } = snapshotSelector(params);
     const parseRes = updateProgressSnapshotSchema.safeParse(input);
     if (!parseRes.success) {
       return fail(400, {
@@ -49,7 +58,7 @@ export function createProgressOperations(context: ApplicationContext) {
     }
 
     try {
-      const updated = await writeLock.run(() => store.updateProgressSnapshot(id, parseRes.data));
+      const updated = await writeLock.run(() => store.updateProgressSnapshot(id, parseRes.data, by));
       return updated;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -61,12 +70,12 @@ export function createProgressOperations(context: ApplicationContext) {
   };
 
   /** revokeSnapshot: validates input and preserves existing business rules. */
-  const revokeSnapshot = async (input: unknown = {}, params: { id: string }) => {
-    const { id } = params as { id: string };
+  const revokeSnapshot = async (input: unknown = {}, params: SnapshotParams) => {
+    const { id, by } = snapshotSelector(params);
     const reason = (input as { reason?: string })?.reason || 'manual_revocation';
 
     try {
-      const revoked = await writeLock.run(() => store.revokeProgressSnapshot(id, reason));
+      const revoked = await writeLock.run(() => store.revokeProgressSnapshot(id, reason, by));
       return revoked;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -78,9 +87,9 @@ export function createProgressOperations(context: ApplicationContext) {
   };
 
   /** snapshotHistory: validates input and preserves existing business rules. */
-  const snapshotHistory = async (input: unknown = {}, params: { id: string }) => {
-    const { id } = params as { id: string };
-    const snap = store.getProgressSnapshot(id);
+  const snapshotHistory = async (input: unknown = {}, params: SnapshotParams) => {
+    const { id, by } = snapshotSelector(params);
+    const snap = store.getProgressSnapshot(id, by);
     if (!snap) {
       return fail(404, {
         error: 'SNAPSHOT_NOT_FOUND',
@@ -163,7 +172,7 @@ export function createProgressOperations(context: ApplicationContext) {
       });
     }
 
-    const { previewId, confirmedFrontendIds } = parseRes.data;
+    const { previewId, confirmedFrontendIds, confirmedItemIndexes } = parseRes.data;
 
     // 1. Replay durable result if already committed
     const existing = store.getProgressImportResult(previewId);
@@ -203,12 +212,16 @@ export function createProgressOperations(context: ApplicationContext) {
     // 3. Commit under mutex
     try {
       const summary = await writeLock.run(() => {
-        return store.commitProgressImport(previewId, active.preview, confirmedFrontendIds);
+        return store.commitProgressImport(previewId, active.preview, confirmedFrontendIds, confirmedItemIndexes);
       });
 
       activeProgressPreviews.delete(previewId);
       return summary;
     } catch (err) {
+      if (err instanceof ProgressImportError) {
+        if (err.code === 'DATABASE_CHANGED') activeProgressPreviews.delete(previewId);
+        return fail(err.code === 'DATABASE_CHANGED' ? 409 : 400, { error: err.code, message: err.message });
+      }
       return fail(500, {
         error: 'STORAGE_ERROR',
         message: err instanceof Error ? err.message : String(err),
