@@ -1,5 +1,5 @@
 /** Render the same CommonMark, GFM and math syntax used by the formatter. */
-import React, { memo, useDeferredValue, useRef } from 'react';
+import React, { memo, useDeferredValue, useMemo, useRef } from 'react';
 import { ExternalLink, FileText } from 'lucide-react';
 import Markdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -9,6 +9,7 @@ import { CopyButton } from './CopyButton.tsx';
 import { parseWorkspaceLink, type WorkspaceLink } from '../../../../packages/contracts/src/workspace-links.ts';
 import type { ChatContextSummary } from '../../../../packages/contracts/src/chat.ts';
 import { chatMarkdownLinks } from '../chat/chat-markdown-links.ts';
+import { highlightCode } from '../chat/code-highlight.ts';
 import { isTauri } from '../platform/index.ts';
 
 const plugins = [remarkGfm, remarkMath];
@@ -39,15 +40,23 @@ function CodeBlock({ language, copy, lang, children, ...props }: React.Component
   );
 }
 
+/** The text of a fenced block with its comments, strings, numbers and keywords coloured; the text itself is unchanged. */
+const ColouredCode = memo(function ColouredCode({ code, language }: { code: string; language: string }) {
+  const tokens = useMemo(() => highlightCode(code, language), [code, language]);
+  return <>{tokens.map((token, index) => token.kind ? <span key={index} className={`code-${token.kind}`}>{token.text}</span> : token.text)}</>;
+});
+
 /**
  * Render source as React nodes without executing raw HTML or loading images.
  *
  * @param copyCode Give every fenced block a copy button.
+ * @param colourCode Colour the syntax of fenced blocks whose language is known.
  */
-export const RenderedMarkdown = memo(function RenderedMarkdown({ content, lang, copyCode = false, onWorkspaceLink, conversationLanguage, problem }: {
+export const RenderedMarkdown = memo(function RenderedMarkdown({ content, lang, copyCode = false, colourCode = false, onWorkspaceLink, conversationLanguage, problem }: {
   content: string;
   lang: Language;
   copyCode?: boolean;
+  colourCode?: boolean;
   onWorkspaceLink?: (link: WorkspaceLink) => void;
   conversationLanguage?: Language;
   problem?: ChatContextSummary['problem'];
@@ -92,6 +101,8 @@ export const RenderedMarkdown = memo(function RenderedMarkdown({ content, lang, 
         ),
         code: ({ node: _node, className, children, ...props }) => {
           if (className?.includes('math-inline')) return <span className="notes-math-inline">{children}</span>;
+          const language = colourCode && typeof children === 'string' ? /(?:^|\s)language-([^\s]+)/.exec(className ?? '')?.[1] : undefined;
+          if (language) return <code {...props} className={className}><ColouredCode code={children as string} language={language} /></code>;
           return <code {...props} className={className}>{children}</code>;
         },
       }}

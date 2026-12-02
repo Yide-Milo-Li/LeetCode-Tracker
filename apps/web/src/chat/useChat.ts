@@ -46,8 +46,15 @@ export interface ChatEntry {
   /** On a question from the hint ladder: the problem and the rung it asked for. */
   hint?: ChatHint;
   /** A preset with a short display label. The full question stays in content. */
-  preset?: 'review' | 'similar' | 'save-note' | 'session-note';
+  preset?: 'review' | 'similar' | 'save-note' | 'session-note' | 'example' | 'complexity' | 'quiz';
+  /** On a finished answer: the model that wrote it, or the local lookup that needed none. */
+  answeredBy?: ChatAnsweredBy;
 }
+
+export type ChatAnsweredBy =
+  | { provider: ChatModelSelection['provider']; model: string }
+  /** Answered from the catalog or the tracker without a request to any provider. */
+  | { source: 'catalog' | 'tracker' };
 
 /** Rung of the hint ladder a question asked for; see `chat-presets.ts`. */
 export interface ChatHint {
@@ -116,6 +123,19 @@ export function canRetryChatAnswer(entry: ChatEntry | undefined): boolean {
   return !entry?.writeOutcomeUnknown && !entry?.changes?.some(change => change.automatic);
 }
 
+/**
+ * The question that may be edited and asked again: the last one, when it was typed rather than a
+ * preset and its answer can be replaced. An answer that saved something, or holds a change the
+ * user acted on, stays, because its card is the only receipt and undo of that write.
+ */
+export function editableQuestion(entries: readonly ChatEntry[]): ChatEntry | null {
+  const at = entries.findLastIndex(entry => entry.role === 'user');
+  const question = entries[at];
+  if (!question || question.hint || question.preset || at < entries.length - 2) return null;
+  const answer = entries[at + 1];
+  return canRetryChatAnswer(answer) && !hasActedChanges(answer) ? question : null;
+}
+
 /** A conversation as the switcher lists it. */
 export interface ChatThreadSummary extends ChatThreadRef {
   usedAt: number;
@@ -145,6 +165,11 @@ export interface ChatController {
    * confirmed: then it stays, and the question is asked again after it.
    */
   retry(options?: ChatRecipient): void;
+  /**
+   * Replace the last question with `text` and ask that instead; its earlier answer is dropped.
+   * Ignored when {@link editableQuestion} offers nothing, while answering, or when the text is blank.
+   */
+  edit(text: string, options?: ChatRecipient): void;
   selectionOf(key: string): ChatModelSelection | undefined;
   setSelection(selection: ChatModelSelection): void;
   /** The entries of any conversation, by key; empty for one that has none. */
@@ -356,7 +381,7 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
       } else {
         terminal = true;
         settle(({ writeOutcomeUnknown: _writeOutcomeUnknown, ...entry }) => event.type === 'done'
-          ? { ...entry, state: 'done' }
+          ? { ...entry, state: 'done', answeredBy: 'source' in event ? { source: event.source } : { provider: event.provider, model: event.model } }
           : { ...entry, state: 'error', error: { code: event.error, message: event.message } });
       }
     };
@@ -443,6 +468,17 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     } else {
       run(current, entries.slice(0, lastQuestion + 1), recipient);
     }
+  }, [run]);
+
+  const edit = useCallback((text: string, recipient: ChatRecipient = {}) => {
+    const content = text.trim();
+    const { current, threads } = stateRef.current;
+    if (!content || controllers.current.has(current.key)) return;
+    const entries = threads[current.key]?.entries ?? [];
+    const question = editableQuestion(entries);
+    if (!question) return;
+    // A new ID: the edited question is a different entry, so nothing keyed to the old one carries over.
+    run(current, [...entries.slice(0, entries.indexOf(question)), { id: crypto.randomUUID(), role: 'user', content, state: 'done' }], recipient);
   }, [run]);
 
   const entriesOf = useCallback((key: string) => stateRef.current.threads[key]?.entries ?? NO_ENTRIES, []);
@@ -579,7 +615,7 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     entries: state.threads[state.current.key]?.entries ?? NO_ENTRIES,
     busy: busyKeys.has(state.current.key),
     anyBusy: busyKeys.size > 0,
-    threads, select, send, retry, entriesOf, selectionOf, setSelection, stop, clear, cleared: state.cleared?.ref ?? null, undoClear,
+    threads, select, send, retry, edit, entriesOf, selectionOf, setSelection, stop, clear, cleared: state.cleared?.ref ?? null, undoClear,
     draft: state.drafts[state.current.key] ?? '',
     setDraft, confirmChange, dismissChange, undoChange,
   };

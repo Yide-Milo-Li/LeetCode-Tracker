@@ -39,6 +39,12 @@ export type ChatAction =
   | { kind: 'similar' }
   /** Put the last answer into the problem's note, as a change the user confirms. */
   | { kind: 'save-note' }
+  /** Trace the idea discussed so far on a small input. */
+  | { kind: 'example' }
+  /** Time and space cost of the approach under discussion. */
+  | { kind: 'complexity' }
+  /** A recall quiz, one question at a time. */
+  | { kind: 'quiz' }
   /** A bounded transcript of this practice visit, captured when the user asks for a draft. */
   | { kind: 'session-note'; prompt: string };
 

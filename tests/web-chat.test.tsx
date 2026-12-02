@@ -1011,7 +1011,7 @@ it('offers graded hints for the attached problem, then the solution, and a revie
   setChatProblem({ frontendId: '42', title: 'Trapping Rain Water' });
   await openPanel();
   const lastQuestion = () => requests.at(-1)!.messages.at(-1)!.content;
-  const nextHint = () => document.querySelector('.chat-context .chat-action')?.textContent ?? null;
+  const nextHint = () => document.querySelector('.chat-context [data-action="hint"]')?.textContent ?? null;
   /** Click the next rung once the previous answer has finished. */
   const press = async (name: string, sent: number) => {
     await waitFor(() => assert.equal((screen.getByRole('button', { name }) as HTMLButtonElement).disabled, false));
@@ -2069,4 +2069,316 @@ it('waits for the stored conversations before asking, so a question continues it
   assert.deepEqual(requests[0].messages.map(message => message.content), ['Earlier', 'Before', 'Next']);
   // The stored turns are kept, not replaced by a conversation that starts at the new question.
   await waitFor(() => assert.equal(loadChatState().threads.general.entries.length, 4));
+});
+
+const { commandQuery, matchCommands } = await import('../apps/web/src/chat/chat-commands.ts');
+const { conversationMarkdown, examplePrompt, quizPrompt } = await import('../apps/web/src/chat/chat-presets.ts');
+const { editableQuestion } = await import('../apps/web/src/chat/useChat.ts');
+
+/** A general answer: no problem attached. */
+const reply = (text: string): ChatStreamEvent[] => [
+  { type: 'context', context: {} },
+  { type: 'delta', text },
+  { type: 'done', provider: 'openai', model: 'gpt-6-luna' },
+];
+const options = () => screen.queryAllByRole('option').map(option => option.textContent);
+const field = () => screen.getByRole('textbox') as HTMLTextAreaElement;
+const type = (text: string) => act(async () => { fireEvent.change(field(), { target: { value: text } }); });
+const press = (key: string) => act(async () => { fireEvent.keyDown(field(), { key }); });
+
+it('tells a command from a question that starts with a slash, and filters by ID, name and keyword', () => {
+  assert.equal(commandQuery('/'), '');
+  assert.equal(commandQuery('/Hin'), 'hin');
+  // A path or a fraction is a question: it has a space, a line break or text before the slash.
+  for (const draft of ['', 'hint', '/usr/bin is on my PATH', '/hint\n', 'O(n)/2', ' /hint']) assert.equal(commandQuery(draft), null, draft);
+
+  const commands = [
+    { id: 'hint', label: 'Next hint (2/3)', keywords: 'clue 提示' },
+    { id: 'complexity', label: 'Analyze complexity', keywords: 'big-o 复杂度' },
+    { id: 'copy', label: 'Copy conversation', keywords: 'export 复制' },
+  ];
+  const ids = (query: string) => matchCommands(commands, query).map(command => command.id);
+  assert.deepEqual(ids(''), ['hint', 'complexity', 'copy']);
+  // IDs that start with the text come first, then names and keywords that contain it.
+  assert.deepEqual(ids('co'), ['complexity', 'copy']);
+  assert.deepEqual(ids('c'), ['complexity', 'copy', 'hint']);
+  assert.deepEqual(ids('复杂'), ['complexity']);
+  assert.deepEqual(ids('nothing'), []);
+});
+
+it('runs a command from the list with the keyboard, and closes the list before the panel on Esc', async () => {
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'gpt-6-luna' }));
+  mock.method(api, 'getPracticeRecords', async () => ({ total: 0, page: 1, limit: 1, items: [] }));
+  const copied: string[] = [];
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { copied.push(text); } } });
+  const requests = serveChat(answer('Name the invariant first.'), answer('A path, not a command.'));
+  setChatProblem(rain);
+  await openPanel();
+
+  // An empty conversation has nothing to copy or clear, and no practice to review.
+  await type('/');
+  assert.deepEqual(options(), ['Give me a hint/hint', 'Show an example/example', 'Analyze complexity/complexity', 'Quiz me/quiz', 'Find similar problems/similar']);
+  const list = screen.getByRole('listbox', { name: 'Commands' });
+  assert.equal(field().getAttribute('aria-controls'), list.id);
+  assert.equal(field().getAttribute('aria-activedescendant'), screen.getAllByRole('option')[0].id);
+  // The arrow keys move through the list and wrap.
+  await press('ArrowUp');
+  assert.equal(screen.getByRole('option', { selected: true }).textContent, 'Find similar problems/similar');
+  await press('ArrowDown');
+  assert.equal(screen.getByRole('option', { selected: true }).textContent, 'Give me a hint/hint');
+
+  // Esc closes the list and leaves both the panel and the typed text.
+  await type('/qu');
+  assert.deepEqual(options(), ['Quiz me/quiz']);
+  await press('Escape');
+  assert.deepEqual(options(), []);
+  assert.ok(screen.getByRole('complementary'));
+  assert.equal(field().value, '/qu');
+  assert.equal(requests.length, 0);
+
+  // Typing on reopens it; Enter runs the command instead of sending its name.
+  await type('/quiz');
+  await press('Enter');
+  await waitFor(() => screen.getByText('Name the invariant first.'));
+  assert.equal(requests[0].messages[0].content, quizPrompt('en', rain));
+  assert.equal(field().value, '');
+  assert.ok(screen.getByText('Quiz me'));
+
+  // The button opens the same list over a draft, which is kept.
+  await type('half a thought');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Commands' })); });
+  assert.deepEqual(options().slice(-2), ['Copy conversation/copy', 'Clear conversation/clear']);
+  await act(async () => { fireEvent.click(screen.getByRole('option', { name: /Copy conversation/ })); });
+  await waitFor(() => screen.getByText('Conversation copied as Markdown'));
+  assert.deepEqual(copied, ['# AI chat: #42 Trapping Rain Water\n\n### You\n\nQuiz me\n\n### AI\n\nName the invariant first.\n']);
+  assert.equal(field().value, 'half a thought');
+
+  // Text with a slash that is not a command goes out as a question.
+  await type('/usr/bin is on my PATH, why?');
+  assert.deepEqual(options(), []);
+  await press('Enter');
+  await waitFor(() => screen.getByText('A path, not a command.'));
+  assert.equal(requests[1].messages.at(-1)!.content, '/usr/bin is on my PATH, why?');
+
+  // Clearing from the list keeps the usual way back.
+  await type('/clear');
+  await press('Enter');
+  assert.equal(screen.queryByText('A path, not a command.'), null);
+  assert.ok(screen.getByRole('button', { name: 'Undo deletion' }));
+  assert.equal(conversationMarkdown([], 'zh', '通用对话'), '# AI 对话: 通用对话\n');
+});
+
+it('edits the last question in place, replaces its answer and gives the earlier draft back', async () => {
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'gpt-6-luna' }));
+  const requests = serveChat(reply('Kept answer.'), reply('Misread answer.'), reply('Corrected answer.'));
+  await openPanel();
+  await ask('What is a heap?');
+  await waitFor(() => screen.getByText('Kept answer.'));
+  await ask('Waht is DP?');
+  await waitFor(() => screen.getByText('Misread answer.'));
+
+  // Only the last question can be replaced; earlier turns have answers built on them.
+  await waitFor(() => assert.equal(screen.getAllByRole('button', { name: 'Edit and ask again' }).length, 1));
+  assert.equal(screen.getAllByRole('button', { name: 'Copy question' }).length, 2);
+  await type('for later');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Edit and ask again' })); });
+  assert.equal(field().value, 'Waht is DP?');
+  assert.ok(screen.getByText('Editing your last question. Sending replaces its answer.'));
+  assert.equal(screen.getByText('Waht is DP?', { selector: 'p' }).closest('.chat-entry-user')!.hasAttribute('data-editing'), true);
+
+  // Esc ends the edit first and gives the earlier draft back; the panel stays.
+  await press('Escape');
+  assert.ok(screen.getByRole('complementary'));
+  assert.equal(screen.queryByText(/Editing your last question/), null);
+  assert.equal(field().value, 'for later');
+  assert.equal(requests.length, 2);
+
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Edit and ask again' })); });
+  await type('What is DP?');
+  await press('Enter');
+  await waitFor(() => screen.getByText('Corrected answer.'));
+  // The misread question and its answer are gone from the screen and from what the model sees.
+  assert.deepEqual(requests[2].messages.map(turn => turn.content), ['What is a heap?', 'Kept answer.', 'What is DP?']);
+  assert.equal(screen.queryByText('Waht is DP?'), null);
+  assert.equal(screen.queryByText('Misread answer.'), null);
+  assert.equal(field().value, 'for later');
+  await waitFor(() => assert.deepEqual(loadChatState().threads.general.entries.map(entry => entry.content),
+    ['What is a heap?', 'Kept answer.', 'What is DP?', 'Corrected answer.']));
+
+  // A preset was never typed, and an answer that saved something must stay with its receipt.
+  const question: ChatEntry = { id: 'q', role: 'user', content: 'Log it', state: 'done' };
+  const kept = { id: 'c', name: 'tracker_add_favorites', args: {}, labels: { problems: {}, folders: {}, lists: {} }, state: 'applied' as const };
+  const saved: ChatEntry = { id: 'a', role: 'assistant', content: 'Saved.', state: 'done', changes: [kept] };
+  assert.equal(editableQuestion([question, { ...saved, changes: [] }]), question);
+  assert.equal(editableQuestion([question, saved]), null);
+  assert.equal(editableQuestion([question, { ...saved, changes: [{ ...kept, state: 'pending' }] }]), question);
+  assert.equal(editableQuestion([{ ...question, hint: { frontendId: '42', level: 1 } }, { ...saved, changes: [] }]), null);
+  assert.equal(editableQuestion([{ ...question, preset: 'quiz' }]), null);
+  // An earlier question has later turns built on it.
+  assert.equal(editableQuestion([question, { ...saved, changes: [] }, { ...question, id: 'q2', preset: 'quiz' }, { ...saved, id: 'a2', changes: [] }]), null);
+  assert.equal(editableQuestion([]), null);
+});
+
+it('offers follow-ups after an answer about a problem and names who answered', async () => {
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'gpt-6-luna' }));
+  mock.method(api, 'getPracticeRecords', async () => ({ total: 0, page: 1, limit: 1, items: [] }));
+  const requests = serveChat(answer('Think about the walls.'), answer('Take [0,1,0,2].'), [
+    { type: 'context', context: {} },
+    { type: 'delta', text: 'Open it in the tracker.' },
+    { type: 'done', source: 'tracker' },
+  ]);
+  setChatProblem(rain);
+  await openPanel();
+  const followUps = () => Array.from(document.querySelectorAll('.chat-context .chat-action')).map(button => button.textContent);
+  assert.deepEqual(followUps(), []);
+
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Give me a hint' })); });
+  await waitFor(() => screen.getByText('Think about the walls.'));
+  // The next rung leads, then two ways to go deeper.
+  assert.deepEqual(followUps(), ['Next hint (2/3)', 'Show an example', 'Quiz me']);
+  assert.equal(document.querySelector('.chat-answered-by')?.textContent, 'OpenAI · gpt-6-luna');
+
+  await waitFor(() => assert.equal((screen.getByRole('button', { name: 'Show an example' }) as HTMLButtonElement).disabled, false));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show an example' })); });
+  await waitFor(() => screen.getByText('Take [0,1,0,2].'));
+  assert.equal(requests[1].messages.at(-1)!.content, examplePrompt('en', rain));
+  // The follow-up just used makes room for another one.
+  assert.deepEqual(followUps(), ['Next hint (2/3)', 'Quiz me', 'Analyze complexity']);
+
+  // An answer that came from the device says so, and keeps that label when stored.
+  await ask('Open this problem');
+  await waitFor(() => screen.getByText('Open it in the tracker.'));
+  const byline = () => Array.from(document.querySelectorAll('.chat-answered-by')).map(node => node.textContent);
+  assert.deepEqual(byline(), ['OpenAI · gpt-6-luna', 'OpenAI · gpt-6-luna', 'Local lookup']);
+  await waitFor(() => assert.deepEqual(loadChatState().threads['problem:42'].entries.at(-1)!.answeredBy, { source: 'tracker' }));
+});
+
+it('searches a long History by problem and by question', async () => {
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'gpt-6-luna' }));
+  const stored = (frontendId: string, title: string, content: string, usedAt: number) => ({
+    ...problemThread({ frontendId, title }), usedAt, entries: [{ id: `q${frontendId}`, role: 'user' as const, content, state: 'done' as const }],
+  });
+  const now = Date.now();
+  const few = [stored('1', 'Two Sum', 'Why a hash map?', now - 1), stored('15', '3Sum', 'How do I skip duplicates?', now - 2),
+    stored('42', 'Trapping Rain Water', 'Stack or pointers?', now - 3), stored('70', 'Climbing Stairs', 'Is this Fibonacci?', now - 4),
+    stored('200', 'Number of Islands', 'BFS or DFS?', now - 5)];
+  saveChatState({ current: GENERAL_THREAD, threads: Object.fromEntries(few.map(thread => [thread.key, thread])) });
+  await openPanel();
+  await openHistory();
+  const history = () => within(screen.getByRole('group', { name: 'Conversation history' }));
+  const rows = () => history().queryAllByRole('button', { name: /^#/ }).map(button => button.textContent!.match(/^#\d+/)![0]);
+  // A short list is read at a glance.
+  assert.deepEqual(rows(), ['#1', '#15', '#42', '#70', '#200']);
+  assert.equal(history().queryByRole('searchbox'), null);
+  cleanup();
+
+  const more = stored('322', 'Coin Change', 'Top-down or bottom-up?', now - 6);
+  saveChatState({ current: GENERAL_THREAD, threads: Object.fromEntries([...few, more].map(thread => [thread.key, thread])) });
+  await openPanel();
+  await openHistory();
+  const search = history().getByRole('searchbox', { name: 'Search conversations' });
+  assert.deepEqual(rows(), ['#1', '#15', '#42', '#70', '#200', '#322']);
+  await act(async () => { fireEvent.change(search, { target: { value: 'sum' } }); });
+  assert.deepEqual(rows(), ['#1', '#15']);
+  // The last question is searched too.
+  await act(async () => { fireEvent.change(search, { target: { value: 'bottom-UP' } }); });
+  assert.deepEqual(rows(), ['#322']);
+  await act(async () => { fireEvent.change(search, { target: { value: 'heap' } }); });
+  assert.deepEqual(rows(), []);
+  assert.ok(history().getByText('No conversation matches “heap”'));
+});
+
+it('follows an answer until its question reaches the top, and offers the way back to the latest text', async () => {
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'gpt-6-luna' }));
+  serveChat(reply('A long answer.'));
+  await openPanel();
+  const log = screen.getByRole('log');
+  // A log 400px tall holding 1000px of text; the question asked next sits 500px down.
+  Object.defineProperties(log, { scrollHeight: { configurable: true, value: 1000 }, clientHeight: { configurable: true, value: 400 } });
+  mock.method(dom.window.HTMLElement.prototype, 'getBoundingClientRect', function (this: HTMLElement) {
+    return { top: this.classList.contains('chat-entry-user') ? 500 - log.scrollTop : 0 } as DOMRect;
+  });
+  const jump = () => screen.queryByRole('button', { name: 'Jump to latest' });
+
+  await ask('Explain it');
+  await waitFor(() => screen.getByText('A long answer.'));
+  // The view stops with the question at the top, 12px clear of the edge, instead of chasing the end.
+  assert.equal(log.scrollTop, 488);
+  await act(async () => { fireEvent.scroll(log); });
+  assert.ok(jump());
+
+  // The button goes to the end and hands the keyboard back to the field.
+  await act(async () => { fireEvent.click(jump()!); });
+  assert.equal(log.scrollTop, 600);
+  assert.equal(jump(), null);
+  assert.equal(document.activeElement, field());
+
+  // Scrolling up to reread is left alone when the conversation changes.
+  log.scrollTop = 120;
+  await act(async () => { fireEvent.scroll(log); });
+  assert.ok(jump());
+  await type('a draft');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Enlarge panel' })); });
+  assert.equal(log.scrollTop, 120);
+});
+
+it('shows the length of a message only as it nears the limit', async () => {
+  const { CHAT_MAX_MESSAGE_CHARS } = await import('../packages/contracts/src/chat-limits.ts');
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'gpt-6-luna' }));
+  await openPanel();
+  const counter = () => document.querySelector('.chat-counter');
+  await type('x'.repeat(CHAT_MAX_MESSAGE_CHARS * 0.9 - 1));
+  assert.equal(counter(), null);
+  await type('x'.repeat(CHAT_MAX_MESSAGE_CHARS * 0.9));
+  assert.equal(counter()?.textContent, '21,600 / 24,000');
+  assert.equal(counter()?.hasAttribute('data-full'), false);
+  await type('x'.repeat(CHAT_MAX_MESSAGE_CHARS));
+  assert.equal(counter()?.textContent, '24,000 / 24,000');
+  assert.equal(counter()?.getAttribute('role'), 'status');
+});
+
+const { highlightCode } = await import('../apps/web/src/chat/code-highlight.ts');
+
+it('colours code without changing its text, and leaves unknown languages plain', async () => {
+  const marked = (code: string, language?: string) => highlightCode(code, language).filter(token => token.kind).map(token => `${token.kind}:${token.text}`);
+  const samples: Array<[string, string | undefined]> = [
+    ['def trap(height: list[int]) -> int:\n    # walls "left" and right\n    return 0x1F + 1_000 if height else None\n', 'python'],
+    ['"""Docstring with # no comment\nand a second line."""\nname = \'it\\\'s\'', 'py'],
+    ['fn longest<\'a>(x: &\'a str) -> &\'a str { let c = \'x\'; x } // done', 'rust'],
+    ['const url = "http://example.test"; /* block\ncomment */ let n = `a ${b}`;', 'ts'],
+    ['SELECT name FROM users WHERE id = 7 -- by key', 'sql'],
+    ['for i in range(n): total += i', undefined],
+    ['plain words in a made-up language', 'pseudocode'],
+    ['', 'python'],
+  ];
+  // Whatever is coloured, the tokens join back to the exact input.
+  for (const [code, language] of samples) assert.equal(highlightCode(code, language).map(token => token.text).join(''), code, language);
+
+  assert.deepEqual(marked(...samples[0]), [
+    'keyword:def', 'comment:# walls "left" and right', 'keyword:return', 'number:0x1F', 'number:1_000', 'keyword:if', 'keyword:else', 'keyword:None',
+  ]);
+  // A hash inside a string is text, and an escaped quote does not end the string.
+  assert.deepEqual(marked(...samples[1]), ['string:"""Docstring with # no comment\nand a second line."""', 'string:\'it\\\'s\'']);
+  // A lifetime is not the start of a string; a character literal is one.
+  assert.deepEqual(marked(...samples[2]), ['keyword:fn', 'keyword:let', 'string:\'x\'', 'comment:// done']);
+  // Slashes inside a string are not a comment.
+  assert.deepEqual(marked(...samples[3]), ['keyword:const', 'string:"http://example.test"', 'comment:/* block\ncomment */', 'keyword:let', 'string:`a ${b}`']);
+  assert.deepEqual(marked(...samples[4]), ['keyword:SELECT', 'keyword:FROM', 'keyword:WHERE', 'number:7', 'comment:-- by key']);
+  assert.deepEqual(marked(...samples[5]), []);
+  assert.deepEqual(marked(...samples[6]), []);
+
+  // In an answer the colours are spans inside the block, and copying still yields the source.
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'gpt-6-luna' }));
+  const copied: string[] = [];
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { copied.push(text); } } });
+  serveChat(reply('```rust\nreturn seen  // done\n```\n\nUse `return` sparingly.'));
+  await openPanel();
+  await ask('Show me');
+  await waitFor(() => screen.getByText('// done'));
+  assert.equal(screen.getByText('return', { selector: 'pre span' }).className, 'code-keyword');
+  assert.equal(screen.getByText('// done').className, 'code-comment');
+  // Inline code is prose, not a block to colour.
+  assert.equal(screen.getByText('return', { selector: ':not(pre) > code' }).children.length, 0);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Copy code' })); });
+  await waitFor(() => assert.deepEqual(copied, ['return seen  // done\n']));
 });

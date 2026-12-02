@@ -48,7 +48,7 @@ export function hintLabel(level: number, lang: Language): string | null {
 }
 
 /** Short display text for a tagged question, including questions restored from storage. */
-export function presetLabel(entry: ChatEntry, lang: Language): string | null {
+export function presetLabel(entry: Pick<ChatEntry, 'hint' | 'preset'>, lang: Language): string | null {
   const zh = lang === 'zh';
   const level = entry.hint?.level;
   if (typeof level === 'number' && Number.isInteger(level) && level >= 1 && level <= SOLUTION_LEVEL) {
@@ -61,6 +61,9 @@ export function presetLabel(entry: ChatEntry, lang: Language): string | null {
     case 'similar': return zh ? '找相似题' : 'Find similar problems';
     case 'save-note': return zh ? '整理进笔记' : 'Save to my note';
     case 'session-note': return zh ? '整理本次笔记' : 'Draft session note';
+    case 'example': return zh ? '举例演示' : 'Show an example';
+    case 'complexity': return zh ? '分析复杂度' : 'Analyze complexity';
+    case 'quiz': return zh ? '考考我' : 'Quiz me';
     default: return null;
   }
 }
@@ -138,6 +141,46 @@ export function similarPrompt(lang: Language, problem: ChatProblemRef): string {
   return lang === 'zh'
     ? `在我的题库里找几道和 ${name} 考察同一模式的题，按由易到难排，并标出我做过哪些。`
     : `Find a few problems in my catalog that test the same pattern as ${name}, ordered from easier to harder, and mark the ones I have already practised.`;
+}
+
+/**
+ * The message that asks for a worked example. It stays at the level of detail the conversation
+ * has reached, so asking for one after the first hint does not skip the rest of the ladder.
+ */
+export function examplePrompt(lang: Language, problem: ChatProblemRef): string {
+  const name = problemName(problem);
+  return lang === 'zh'
+    ? `用一个小例子一步步演示 ${name} 目前讲到的思路，写出关键状态每一步怎么变化。不要超出我们已经讲到的程度。`
+    : `Walk me through what we have covered so far for ${name} on one small example, step by step, showing how the key state changes. Stay at the level of detail we have reached.`;
+}
+
+/** The message that asks for the time and space cost of the approach under discussion. */
+export function complexityPrompt(lang: Language, problem: ChatProblemRef): string {
+  const name = problemName(problem);
+  return lang === 'zh'
+    ? `我们讨论的 ${name} 解法，时间和空间复杂度各是多少？为什么？有没有可能做到更优？`
+    : `What are the time and space complexity of the approach we discussed for ${name}, and why? Say whether a better bound is possible.`;
+}
+
+/** The message that starts a recall quiz: one question at a time, graded after each answer. */
+export function quizPrompt(lang: Language, problem: ChatProblemRef): string {
+  const name = problemName(problem);
+  return lang === 'zh'
+    ? `就 ${name} 考考我：一次只问一个问题，可以考模式、关键观察或边界情况。等我回答后，再指出我答对了什么、漏了什么。不要直接给出解法。`
+    : `Quiz me on ${name}: ask one question at a time about the pattern, the key observation or an edge case. After I answer, tell me what I got right and what I missed. Do not give the solution away.`;
+}
+
+/**
+ * A conversation as Markdown, for pasting into a note or another tool. A preset shows its short
+ * label instead of the canned question, and an answer that never produced text is left out.
+ */
+export function conversationMarkdown(entries: readonly ChatEntry[], lang: Language, title: string): string {
+  const zh = lang === 'zh';
+  const turns = entries.flatMap(entry => {
+    const text = entry.role === 'user' ? presetLabel(entry, lang) ?? entry.content.trim() : entry.content.trim();
+    return text ? [`### ${entry.role === 'user' ? (zh ? '我' : 'You') : 'AI'}\n\n${text}`] : [];
+  });
+  return [`# ${zh ? 'AI 对话' : 'AI chat'}: ${title}`, ...turns].join('\n\n') + '\n';
 }
 
 /**

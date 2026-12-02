@@ -9,8 +9,11 @@
  *
  * Change cards show what the AI proposed for confirmation or already saved with full access.
  */
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowUp, Check, ChevronDown, History, Lightbulb, Maximize2, Minimize2, NotebookPen, RefreshCw, Square, Trash2, X } from 'lucide-react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import {
+  ArrowDown, ArrowUp, CalendarCheck, ChartNoAxesColumn, Check, ChevronDown, ClipboardCheck, ClipboardCopy, Eraser, GraduationCap, History, Lightbulb,
+  ListOrdered, Maximize2, Minimize2, NotebookPen, Pencil, RefreshCw, Shapes, SquareSlash, Square, Target, Timer, Trash2, X,
+} from 'lucide-react';
 import { api } from '../api.ts';
 import { getDefaultReasoningEffort } from '../../../../packages/contracts/src/llm-models.ts';
 import { ChatModelPicker, conversationRecipient, providerNames } from './ChatModelPicker.tsx';
@@ -23,17 +26,30 @@ import { useWorkspace } from '../workspace.tsx';
 import { useAsyncResource } from '../hooks/useAsyncResource.ts';
 import { applyDraft, describeChange, draftOf, isDecided, type AttemptDraft, type ChangeDraft, type ChatChange } from '../chat/chat-changes.ts';
 import type { ChatAction, ChatAsk, ChatProblemRef } from '../chat/chat-context.ts';
-import { hintLabel, hintPrompt, nextHintLevel, presetLabel, reviewPrompt, saveNotePrompt, similarPrompt } from '../chat/chat-presets.ts';
+import { commandQuery, matchCommands, type ChatCommand } from '../chat/chat-commands.ts';
+import {
+  complexityPrompt, conversationMarkdown, examplePrompt, hintLabel, hintPrompt, nextHintLevel, presetLabel, quizPrompt, reviewPrompt, saveNotePrompt,
+  similarPrompt,
+} from '../chat/chat-presets.ts';
 import { setChatWritePermission, useChatDataAccess, useChatWritePermission } from '../chat/chat-settings.ts';
 import { toolLabel } from '../chat/chat-tools.ts';
 import type { ChatDock, Point } from '../chat/chat-position.ts';
 import { GENERAL_THREAD, problemThread, type ChatThreadRef } from '../chat/chat-threads.ts';
-import { canRetryChatAnswer, type ChatController, type ChatEntry } from '../chat/useChat.ts';
+import { canRetryChatAnswer, editableQuestion, type ChatAnsweredBy, type ChatController, type ChatEntry } from '../chat/useChat.ts';
 import { CopyButton } from './CopyButton.tsx';
 import { RenderedMarkdown, WorkspaceAnchor } from './NotesMarkdownPreview.tsx';
 import { problemWorkspaceHref, type WorkspaceLink } from '../../../../packages/contracts/src/workspace-links.ts';
 import { chatLanguageHint } from '../../../../packages/contracts/src/chat-language.ts';
 import { Feedback, IconButton, useActionPopover } from './ui.tsx';
+
+/** How close to the end of the log still counts as reading the newest text. */
+const LATEST_SLACK_PX = 48;
+/** Conversations from which History offers a search field; a shorter list is read at a glance. */
+const HISTORY_SEARCH_FROM = 6;
+/** How long a confirmation such as "copied" stays. */
+const NOTICE_MS = 2400;
+/** Share of the message limit from which the composer shows the count. */
+const COUNTER_FROM = 0.9;
 
 /** Codes for which asking again cannot help until Settings change. */
 const SETTINGS_ERRORS = new Set(['CHAT_NOT_CONFIGURED', 'CHAT_AUTH_ERROR', 'OPENAI_OAUTH_RECONNECT_REQUIRED']);
@@ -219,18 +235,74 @@ function ChangeCard({ change, lang, onConfirm, onDismiss, onUndo }: {
   );
 }
 
-function Question({ entry, lang }: { entry: ChatEntry; lang: Language }) {
+/**
+ * One question. A typed question can be copied, and the last one edited and asked again; a preset
+ * shows its short label and has neither, because its text was never the user's own.
+ *
+ * @param onEdit Present on the question {@link editableQuestion} offers.
+ */
+function Question({ entry, lang, editing, onEdit }: { entry: ChatEntry; lang: Language; editing: boolean; onEdit?: () => void }) {
+  const zh = lang === 'zh';
   const label = presetLabel(entry, lang);
   return (
-    <div className="chat-entry chat-entry-user">
-      {label ? (
-        <details className="chat-preset">
-          <summary aria-label={lang === 'zh' ? `${label}，查看完整提问` : `${label}, view full question`}>{label}</summary>
-          <p>{entry.content}</p>
-        </details>
-      ) : <p>{entry.content}</p>}
+    <div className="chat-entry chat-entry-user" data-editing={editing ? true : undefined}>
+      {!label && (
+        <div className="chat-question-actions">
+          <CopyButton text={() => entry.content} label={zh ? '复制提问' : 'Copy question'} copiedLabel={zh ? '已复制' : 'Copied'} />
+          {onEdit && <IconButton icon={Pencil} size={14} label={zh ? '编辑并重新提问' : 'Edit and ask again'} onClick={onEdit} />}
+        </div>
+      )}
+      <div className="chat-bubble">
+        {label ? (
+          <details className="chat-preset">
+            <summary aria-label={zh ? `${label}，查看完整提问` : `${label}, view full question`}>{label}</summary>
+            <p>{entry.content}</p>
+          </details>
+        ) : <p>{entry.content}</p>}
+      </div>
     </div>
   );
+}
+
+/** Whole seconds since the caller mounted, for waits long enough that a bare label looks stalled. */
+function useElapsedSeconds(): number {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const started = Date.now();
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return seconds;
+}
+
+/** Seconds before a wait shows its length; a high reasoning effort can think for much longer. */
+const ELAPSED_AFTER_SECONDS = 5;
+
+/** What the answer is waiting on. The count is left out of the live region, which would otherwise announce every second. */
+function Waiting({ label, lang, className = '' }: { label: string; lang: Language; className?: string }) {
+  const seconds = useElapsedSeconds();
+  return (
+    <p className={`chat-thinking ${className}`} role="status">
+      {label}
+      {seconds >= ELAPSED_AFTER_SECONDS && <span className="chat-elapsed" aria-hidden="true">{lang === 'zh' ? `${seconds} 秒` : `${seconds}s`}</span>}
+    </p>
+  );
+}
+
+/** Who wrote a finished answer, read defensively because entries come back from storage. */
+function answeredByLabel(by: ChatAnsweredBy | undefined, lang: Language): { text: string; title: string } | null {
+  const zh = lang === 'zh';
+  const raw = by as { provider?: unknown; model?: unknown; source?: unknown } | undefined;
+  if (raw?.source === 'catalog' || raw?.source === 'tracker') {
+    return {
+      text: zh ? '本地查询' : 'Local lookup',
+      title: zh ? '直接从本机的题库和记录得出，没有请求 AI 服务。' : 'Answered from your catalog and records on this device, without a request to an AI provider.',
+    };
+  }
+  if (typeof raw?.model !== 'string' || !raw.model || typeof raw.provider !== 'string' || !(raw.provider in providerNames)) return null;
+  const provider = providerNames[raw.provider as keyof typeof providerNames];
+  const model = raw.model.replace(/^models\//, '');
+  return { text: `${provider} · ${model}`, title: zh ? `由 ${provider} 的 ${model} 回答` : `Answered by ${model} from ${provider}` };
 }
 
 function AnswerSources({ context, tools, lang, onWorkspaceLink }: Pick<ChatEntry, 'context' | 'tools'> & {
@@ -318,19 +390,16 @@ function Answer({ entry, conversationLanguage, lang, isLast, busy, onRetry, onSa
   const canRetry = isLast && !busy && canRetryChatAnswer(entry);
   // Say what is being read instead of a bare "thinking", before any text and between paragraphs.
   const reading = entry.reading ? toolLabel(entry.reading, lang) : undefined;
+  const readingLabel = reading && (zh ? `正在查看${reading}…` : `Reading ${reading}…`);
+  const answeredBy = settled ? answeredByLabel(entry.answeredBy, lang) : null;
   return (
     <div className="chat-entry chat-entry-assistant">
       {entry.content
-        ? <div className="notes-preview-pane chat-answer"><RenderedMarkdown content={entry.content} lang={lang}
-            conversationLanguage={conversationLanguage} problem={entry.context?.problem} copyCode onWorkspaceLink={onWorkspaceLink} /></div>
-        : !settled && changes.length === 0 && (
-          <p className="chat-thinking" role="status">
-            {reading ? (zh ? `正在查看${reading}…` : `Reading ${reading}…`) : (zh ? '正在思考…' : 'Thinking…')}
-          </p>
-        )}
-      {entry.content && !settled && reading && (
-        <p className="chat-thinking chat-reading" role="status">{zh ? `正在查看${reading}…` : `Reading ${reading}…`}</p>
-      )}
+        ? <div className="notes-preview-pane chat-answer" data-streaming={!settled && !reading ? true : undefined}><RenderedMarkdown content={entry.content} lang={lang}
+            conversationLanguage={conversationLanguage} problem={entry.context?.problem} copyCode colourCode onWorkspaceLink={onWorkspaceLink} /></div>
+        // Keyed by what is awaited, so the count starts over when a lookup begins.
+        : !settled && changes.length === 0 && <Waiting key={readingLabel ?? ''} label={readingLabel ?? (zh ? '正在思考…' : 'Thinking…')} lang={lang} />}
+      {entry.content && !settled && readingLabel && <Waiting key={readingLabel} className="chat-reading" label={readingLabel} lang={lang} />}
       {changes.map(change => (
         <ChangeCard key={change.id} change={change} lang={lang}
           onConfirm={args => onConfirmChange(change.id, args)} onDismiss={() => onDismissChange(change.id)}
@@ -365,6 +434,7 @@ function Answer({ entry, conversationLanguage, lang, isLast, busy, onRetry, onSa
           {onSaveNote && <button type="button" className="chat-action" onClick={onSaveNote}>
             <NotebookPen size={14} aria-hidden="true" />{zh ? '整理进笔记' : 'Save to my note'}
           </button>}
+          {answeredBy && <span className="chat-answered-by" title={answeredBy.title}>{answeredBy.text}</span>}
         </div>
       )}
       {settled && (entry.content || changes.length > 0) && <AnswerSources context={entry.context} tools={entry.tools} lang={lang} onWorkspaceLink={onWorkspaceLink} />}
@@ -401,8 +471,27 @@ export function ChatPanel({
     if (!button && document.activeElement === undoDeletion.current) lostUndoFocus.current = true;
     undoDeletion.current = button;
   }, []);
-  /** Follow new text only while the reader is at the bottom; scrolling up to reread is respected. */
-  const pinned = useRef(true);
+  /**
+   * What the log does as text arrives. `latest` keeps the newest text in view. `question` follows
+   * only until the question just asked reaches the top, so a long answer can be read from its
+   * start while it is still being written. `free` leaves the reader where they scrolled.
+   */
+  const follow = useRef<'latest' | 'question' | 'free'>('latest');
+  /** The position this panel last scrolled the log to, to tell its own scrolling from the reader's. */
+  const scripted = useRef<number | null>(null);
+  /** The newest text is in view; otherwise a button offers the way back to it. */
+  const [atLatest, setAtLatest] = useState(true);
+  /** The question being edited, with the draft it replaced in the field. */
+  const [editing, setEditing] = useState<{ id: string; draft: string } | null>(null);
+  /**
+   * The command list. `forced` is the button opening it over any draft; `dismissed` is the draft
+   * it was closed on with Esc, so it stays closed until the text changes.
+   */
+  const [commandMenu, setCommandMenu] = useState<{ forced: boolean; dismissed: string | null; active: number }>({ forced: false, dismissed: null, active: 0 });
+  const commandListId = useId();
+  /** A short confirmation shown above the conversation, such as a finished copy. */
+  const [notice, setNotice] = useState<string | null>(null);
+  const [historyQuery, setHistoryQuery] = useState('');
 
   // The panel stays open while Settings are used, so the provider it names is read again after a
   // saved change (which bumps the workspace revision), when the window regains focus, and when an
@@ -431,7 +520,7 @@ export function ChatPanel({
   const practice = useAsyncResource(async signal => {
     const { total } = await api.getPracticeRecords({ questionFrontendId: frontendId, limit: 1, status: 'active' }, { signal });
     return { frontendId, revision, available: total > 0 };
-  }, [frontendId, revision], ready && empty && Boolean(frontendId));
+  }, [frontendId, revision], ready && Boolean(frontendId));
   const hasPractice = !practice.loading && !practice.error && practice.data?.frontendId === frontendId
     && practice.data?.revision === revision && practice.data.available;
   // The field is disabled until the provider status arrives, so the panel takes focus first; that
@@ -441,10 +530,35 @@ export function ChatPanel({
     if (ready && document.activeElement === panel.current) input.current?.focus();
   }, [ready]);
   // Another conversation opens at its latest turn, whatever the scroll position was before.
-  useLayoutEffect(() => { pinned.current = true; }, [chat.current.key]);
+  useLayoutEffect(() => { follow.current = 'latest'; }, [chat.current.key]);
+  // After every render, not only when turns change: the log also grows or shrinks when the field
+  // gains a line, the follow-ups appear, the provider status arrives or the panel is resized.
   useLayoutEffect(() => {
-    if (pinned.current && log.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [chat.entries, chat.busy]);
+    const node = log.current;
+    if (!node) return;
+    const end = node.scrollHeight - node.clientHeight;
+    let target: number | null = follow.current === 'latest' ? end : null;
+    if (follow.current === 'question') {
+      const question = Array.from(node.querySelectorAll<HTMLElement>('.chat-entry-user')).at(-1);
+      // Measured from the log's content box, so it holds whatever the log's offset parent is.
+      const top = question ? question.getBoundingClientRect().top - node.getBoundingClientRect().top + node.scrollTop - 12 : end;
+      target = Math.min(end, Math.max(0, top));
+    }
+    if (target !== null && Math.abs(node.scrollTop - target) > 1) {
+      scripted.current = target;
+      node.scrollTop = target;
+    }
+    setAtLatest(end - node.scrollTop < LATEST_SLACK_PX);
+  });
+  const showLatest = () => {
+    const node = log.current;
+    if (!node) return;
+    follow.current = 'latest';
+    scripted.current = node.scrollHeight - node.clientHeight;
+    node.scrollTop = scripted.current;
+    setAtLatest(true);
+    focusComposer();
+  };
   useLayoutEffect(() => {
     const field = input.current;
     if (!field) return;
@@ -452,11 +566,38 @@ export function ChatPanel({
     field.style.height = `${Math.min(field.scrollHeight, 148)}px`;
   }, [draft]);
 
+  const editable = ready && !chat.busy ? editableQuestion(chat.entries) : null;
+  // The edit ends when its question is no longer the one that can be replaced: another
+  // conversation is shown, the conversation was cleared, or an answer started some other way.
+  const editingId = editing && editable?.id === editing.id ? editing.id : null;
+  useEffect(() => { if (editing && !editingId) setEditing(null); }, [editing, editingId]);
+  const startEditing = (entry: ChatEntry) => {
+    setEditing({ id: entry.id, draft: editingId ? editing!.draft : draft });
+    setDraft(entry.content);
+    input.current?.focus();
+    // The question being replaced stays in sight while its text is edited below.
+    follow.current = 'free';
+    Array.from(log.current?.querySelectorAll<HTMLElement>('.chat-entry-user') ?? []).at(-1)?.scrollIntoView?.({ block: 'nearest' });
+  };
+  const cancelEditing = () => {
+    if (!editing) return;
+    setDraft(editing.draft);
+    setEditing(null);
+    input.current?.focus();
+  };
+
   const ask = (text: string) => {
     if (!ready || chat.busy || !text.trim()) return;
-    pinned.current = true;
-    chat.send(text, { provider, selection });
-    setDraft('');
+    follow.current = 'question';
+    if (editingId) {
+      chat.edit(text, { provider, selection });
+      // What was in the field before the edit comes back.
+      setDraft(editing!.draft);
+      setEditing(null);
+    } else {
+      chat.send(text, { provider, selection });
+      setDraft('');
+    }
     // A suggestion button disappears once the conversation starts; keep the keyboard in the field.
     input.current?.focus();
   };
@@ -482,9 +623,10 @@ export function ChatPanel({
     } else if (action.kind === 'session-note') {
       chat.send(action.prompt, { ...options, preset: 'session-note' });
     } else {
-      chat.send(action.kind === 'similar' ? similarPrompt(lang, target) : saveNotePrompt(lang, target), { ...options, preset: action.kind });
+      const prompts = { similar: similarPrompt, 'save-note': saveNotePrompt, example: examplePrompt, complexity: complexityPrompt, quiz: quizPrompt };
+      chat.send(prompts[action.kind](lang, target), { ...options, preset: action.kind });
     }
-    pinned.current = true;
+    if (shown) follow.current = 'question';
     input.current?.focus();
   };
   useEffect(() => {
@@ -504,19 +646,93 @@ export function ChatPanel({
   ];
   const draftOnly = empty && Boolean(chat.draft);
   const historyThreads = draftOnly ? [chat.current, ...listed] : listed;
+  const historyRowsShown = historyThreads.map(thread => {
+    const question = chat.entriesOf(thread.key).findLast(entry => entry.role === 'user');
+    return { thread, name: threadName(thread, lang), preview: question ? (presetLabel(question, lang) ?? question.content) : undefined };
+  }).filter(({ name, preview }) => `${name}\n${preview ?? ''}`.toLowerCase().includes(historyQuery.trim().toLowerCase()));
   const todayQuestion = zh ? '今天的计划里，我应该先做哪道题？' : "Which problem in today's plan should I start with?";
   const weakQuestion = zh ? '我最近哪类题最薄弱？接下来该怎么补？' : 'Which topics am I weakest at lately, and how should I work on them?';
+  const weekQuestion = zh ? '我这周练得怎么样？接下来应该重点练什么？' : 'How did my practice go this week, and what should I focus on next?';
+  const cannotSend = !ready || chat.busy;
+  const presetName = (preset: NonNullable<ChatEntry['preset']>) => presetLabel({ preset }, lang)!;
+  /** Presets about the conversation's problem, as the starters, follow-ups and commands offer them. */
+  const problemActions = {
+    hint: { id: 'hint', label: nextHint ?? '', keywords: 'hint clue 提示 线索', icon: Lightbulb, run: () => runAction({ kind: 'hint' }) },
+    review: { id: 'review', label: presetName('review'), keywords: 'review retro 复盘 回顾', icon: ClipboardCheck, run: () => runAction({ kind: 'review' }) },
+    similar: { id: 'similar', label: presetName('similar'), keywords: 'similar related 相似 类似', icon: Shapes, run: () => runAction({ kind: 'similar' }) },
+    example: { id: 'example', label: presetName('example'), keywords: 'example trace walk 例子 演示', icon: ListOrdered, run: () => runAction({ kind: 'example' }) },
+    complexity: { id: 'complexity', label: presetName('complexity'), keywords: 'complexity big-o time space 复杂度', icon: Timer, run: () => runAction({ kind: 'complexity' }) },
+    quiz: { id: 'quiz', label: presetName('quiz'), keywords: 'quiz test recall 考 测验 自测', icon: GraduationCap, run: () => runAction({ kind: 'quiz' }) },
+  } satisfies Record<string, ChatCommand>;
+  /** Questions about the whole tracker; each takes a lookup. */
+  const trackerQuestions: ChatCommand[] = [
+    { id: 'today', label: zh ? '今天先做哪道题' : 'Where to start today', text: todayQuestion, keywords: 'today plan 今天 计划', icon: CalendarCheck, run: () => ask(todayQuestion) },
+    { id: 'weak', label: zh ? '我的薄弱题型' : 'My weakest topics', text: weakQuestion, keywords: 'weak topics 薄弱 弱项', icon: Target, run: () => ask(weakQuestion) },
+    { id: 'week', label: zh ? '本周练习小结' : 'This week in review', text: weekQuestion, keywords: 'week summary 本周 总结', icon: ChartNoAxesColumn, run: () => ask(weekQuestion) },
+  ];
   // Questions that take a lookup are offered only while data access provides one.
-  const starters = problem
+  const starters: ChatCommand[] = problem
     ? [
-      { label: zh ? '给个提示' : 'Give me a hint', run: () => runAction({ kind: 'hint' }) },
-      ...(hasPractice ? [{ label: zh ? '复盘练习' : 'Review practice', run: () => runAction({ kind: 'review' }) }] : []),
-      ...(dataAccess ? [{ label: zh ? '找相似题' : 'Find similar problems', run: () => runAction({ kind: 'similar' }) }] : []),
+      problemActions.hint,
+      ...(hasPractice ? [problemActions.review] : []),
+      ...(dataAccess ? [problemActions.similar] : []),
+      problemActions.quiz,
     ]
-    : dataAccess
-      ? [{ label: todayQuestion, run: () => ask(todayQuestion) }, { label: weakQuestion, run: () => ask(weakQuestion) }]
-      : [];
+    : dataAccess ? trackerQuestions : [];
+  // After an answer: the next rung first, then ways to go deeper that the last question did not just use.
+  const lastPreset = chat.entries.findLast(entry => entry.role === 'user')?.preset;
+  const followUps: ChatCommand[] = problem && !empty
+    ? [
+      ...(nextHint ? [problemActions.hint] : []),
+      ...[problemActions.example, problemActions.quiz, problemActions.complexity].filter(action => action.id !== lastPreset),
+    ].slice(0, 3)
+    : [];
   const focusComposer = () => (ready ? input.current : panel.current)?.focus();
+
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(noticeTimer.current), []);
+  const flash = (text: string) => {
+    setNotice(text);
+    clearTimeout(noticeTimer.current);
+    noticeTimer.current = setTimeout(() => setNotice(null), NOTICE_MS);
+  };
+  const copyConversation = () => {
+    const failed = () => flash(zh ? '没有复制成功：浏览器未允许访问剪贴板。' : 'Not copied: the browser did not allow clipboard access.');
+    if (!navigator.clipboard) failed();
+    else void navigator.clipboard.writeText(conversationMarkdown(chat.entries, lang, title))
+      .then(() => flash(zh ? '已复制整段对话（Markdown）' : 'Conversation copied as Markdown'), failed);
+  };
+  const commands: ChatCommand[] = [
+    ...(problem
+      ? [
+        ...(nextHint ? [problemActions.hint] : []),
+        problemActions.example, problemActions.complexity, problemActions.quiz,
+        ...(dataAccess && hasPractice ? [problemActions.review] : []),
+        ...(dataAccess ? [problemActions.similar] : []),
+      ]
+      : dataAccess ? trackerQuestions : []).map(command => ({ ...command, disabled: cannotSend })),
+    ...(empty ? [] : [
+      { id: 'copy', label: zh ? '复制整段对话' : 'Copy conversation', keywords: 'copy export markdown 复制 导出', icon: ClipboardCopy, run: copyConversation },
+      { id: 'clear', label: zh ? '清空这段对话' : 'Clear conversation', keywords: 'clear delete reset new 清空 删除 重置', icon: Eraser, run: () => chat.clear() },
+    ]),
+  ];
+  const typedCommand = commandQuery(draft);
+  const commandFilter = typedCommand ?? (commandMenu.forced ? '' : null);
+  const shownCommands = commandFilter !== null && commandMenu.dismissed !== draft ? matchCommands(commands, commandFilter) : [];
+  const activeCommand = Math.min(commandMenu.active, shownCommands.length - 1);
+  const closedCommandMenu = { forced: false, dismissed: null, active: 0 };
+  const activeCommandId = shownCommands.length ? `${commandListId}-${shownCommands[activeCommand].id}` : undefined;
+  useEffect(() => {
+    if (activeCommandId) document.getElementById(activeCommandId)?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeCommandId]);
+  const runCommand = (command: ChatCommand) => {
+    if (command.disabled) return;
+    // The typed command is spent; a draft the list was opened over stays for later.
+    if (typedCommand !== null) setDraft('');
+    setCommandMenu(closedCommandMenu);
+    command.run();
+    input.current?.focus();
+  };
   const openConversation = (thread: ChatThreadRef) => {
     switcher.close();
     chat.select(thread);
@@ -533,9 +749,11 @@ export function ChatPanel({
   }, [chat.cleared, switcher.open, switcher.triggerProps.ref]);
 
   const clearConversation = (key: string, index: number) => {
-    historyFocus.current = { key: (historyThreads[index + 1] ?? historyThreads[index - 1])?.key };
+    historyFocus.current = { key: (historyRowsShown[index + 1] ?? historyRowsShown[index - 1])?.thread.key };
     chat.clear(key);
   };
+  // A search belongs to one opening of the list.
+  useEffect(() => { if (!switcher.open) setHistoryQuery(''); }, [switcher.open]);
   const undoClear = () => {
     if (switcher.open) historyFocus.current = { key: chat.cleared?.key };
     else focusComposer();
@@ -600,11 +818,16 @@ export function ChatPanel({
               </button>
             )}
             {switcher.open && deletionFeedback}
-            {historyThreads.map((thread, index) => {
-              const name = threadName(thread, lang);
+            {historyThreads.length >= HISTORY_SEARCH_FROM && (
+              <input type="search" className="chat-history-search" value={historyQuery} onChange={event => setHistoryQuery(event.target.value)}
+                placeholder={zh ? '搜索题号、题名或提问' : 'Search by number, title or question'}
+                aria-label={zh ? '搜索对话' : 'Search conversations'} />
+            )}
+            {historyThreads.length > 0 && !historyRowsShown.length && (
+              <p className="chat-history-empty" role="status">{zh ? `没有匹配「${historyQuery.trim()}」的对话` : `No conversation matches “${historyQuery.trim()}”`}</p>
+            )}
+            {historyRowsShown.map(({ thread, name, preview }, index) => {
               const stored = chat.threads.find(candidate => candidate.key === thread.key);
-              const question = chat.entriesOf(thread.key).findLast(entry => entry.role === 'user');
-              const preview = question ? (presetLabel(question, lang) ?? question.content) : undefined;
               return (
                 <div key={thread.key} className="chat-thread-row">
                   <button type="button" className="notes-dropdown-item" aria-current={thread.key === chat.current.key ? 'true' : undefined}
@@ -639,6 +862,8 @@ export function ChatPanel({
       </header>}
 
       {!switcher.open && deletionFeedback}
+      <p className="chat-notice" role="status" data-visible={notice ? 'true' : undefined}>{notice}</p>
+      <div className="chat-body">
       <div
         ref={log}
         className="chat-log"
@@ -647,7 +872,14 @@ export function ChatPanel({
         tabIndex={0}
         onScroll={event => {
           const node = event.currentTarget;
-          pinned.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
+          const near = node.scrollHeight - node.clientHeight - node.scrollTop < LATEST_SLACK_PX;
+          setAtLatest(near);
+          // A scroll this panel made says nothing about where the reader wants to be.
+          const own = scripted.current;
+          if (own !== null && Math.abs(node.scrollTop - own) <= 2) return;
+          if (!near) follow.current = 'free';
+          // Reading along at the end of a long answer; the end of a short one is where the question mode already rests.
+          else if (follow.current !== 'question' || own === null || node.scrollTop > own) follow.current = 'latest';
         }}
       >
         {connection === 'failed' ? (
@@ -671,11 +903,19 @@ export function ChatPanel({
         )}
         {ready && empty && (
           <div className="chat-empty">
+            <div className="chat-empty-intro">
+              <h3>{problem ? (zh ? '问问这道题' : 'Ask about this problem') : (zh ? '问问你的练习' : 'Ask about your practice')}</h3>
+              <p>{problem
+                ? (zh ? '提示分三级给出：方向、关键观察、伪代码，之后才是完整解法。' : 'Hints come in three steps: a direction, the key observation, then pseudocode. The full solution comes after.')
+                : dataAccess
+                  ? (zh ? '回答可以参考今日计划、练习记录和笔记。' : "Answers can draw on today's plan, your practice records and your notes.")
+                  : (zh ? '按需查阅已关闭，回答只依据这段对话。' : 'Lookups are off, so answers use this conversation alone.')}</p>
+            </div>
             {starters.length > 0 && (
               <ul className="chat-suggestions">
-                {starters.map(starter => (
-                  <li key={starter.label}>
-                    <button type="button" onClick={starter.run}>{starter.label}</button>
+                {starters.map(({ id, label, text, icon: Icon, run }) => (
+                  <li key={id}>
+                    <button type="button" onClick={run}><Icon size={15} aria-hidden="true" /><span>{text ?? label}</span></button>
                   </li>
                 ))}
               </ul>
@@ -692,12 +932,16 @@ export function ChatPanel({
                 ? 'AI 会看到当前页面的名称，也可以按需查阅题库、练习记录和笔记。可在 AI 设置中关闭按需查阅。'
                 : 'The AI sees the current page name and can look up and send data from your catalog, practice records and notes. You can turn off lookups in AI settings.'}</p>}
             </details>
+            <p className="chat-empty-keys">{zh
+              ? <>输入 <kbd className="shortcut-kbd">/</kbd> 使用快捷指令，<kbd className="shortcut-kbd">Shift</kbd> + <kbd className="shortcut-kbd">Enter</kbd> 换行。</>
+              : <>Type <kbd className="shortcut-kbd">/</kbd> for commands. <kbd className="shortcut-kbd">Shift</kbd> + <kbd className="shortcut-kbd">Enter</kbd> adds a line.</>}</p>
           </div>
         )}
         {chat.entries.map((entry, index) => {
           if (entry.role === 'user') {
             conversationLanguage = chatLanguageHint(entry.content) ?? conversationLanguage;
-            return <Question key={entry.id} entry={entry} lang={lang} />;
+            return <Question key={entry.id} entry={entry} lang={lang} editing={entry.id === editingId}
+              onEdit={editable?.id === entry.id ? () => startEditing(entry) : undefined} />;
           }
           const isLast = index === chat.entries.length - 1;
           // The preset refers to the last answer, so put the action on that answer alone.
@@ -705,7 +949,7 @@ export function ChatPanel({
             && entry.state === 'done' && entry.content.trim() && !entry.changes?.length;
           return <Answer key={entry.id} entry={entry} lang={lang} isLast={isLast} busy={chat.busy || !ready}
             conversationLanguage={conversationLanguage}
-            onRetry={() => chat.retry({ provider, selection })} onSaveNote={canSaveNote ? () => runAction({ kind: 'save-note' }) : undefined}
+            onRetry={() => { follow.current = 'question'; chat.retry({ provider, selection }); }} onSaveNote={canSaveNote ? () => runAction({ kind: 'save-note' }) : undefined}
             onOpenAiSettings={onOpenAiSettings} onWorkspaceLink={onWorkspaceLink} onConfirmChange={chat.confirmChange}
             onDismissChange={chat.dismissChange} onUndoChange={chat.undoChange} />;
         })}
@@ -722,16 +966,66 @@ export function ChatPanel({
           </div>
         )}
       </div>
+        {!atLatest && (
+          <button type="button" className="chat-jump" aria-label={zh ? '回到最新内容' : 'Jump to latest'} title={zh ? '回到最新内容' : 'Jump to latest'}
+            onClick={showLatest}>
+            <ArrowDown size={16} aria-hidden="true" />
+          </button>
+        )}
+      </div>
 
-      <form className="chat-composer" onSubmit={event => { event.preventDefault(); ask(draft); }}>
-        {!empty && nextHint && (
+      <form className="chat-composer" onSubmit={event => {
+        event.preventDefault();
+        // Send on a command being typed runs it, as Enter does.
+        if (typedCommand !== null && shownCommands.length) runCommand(shownCommands[activeCommand]);
+        else ask(draft);
+      }}>
+        {shownCommands.length > 0 && (
+          <ul className="chat-commands" role="listbox" id={commandListId} aria-label={zh ? '快捷指令' : 'Commands'}>
+            {shownCommands.map((command, index) => {
+              const Icon = command.icon;
+              return (
+                <li key={command.id} id={`${commandListId}-${command.id}`} role="option" aria-selected={index === activeCommand}
+                  aria-disabled={command.disabled ? true : undefined} title={command.label}
+                  // The field keeps focus, so typing and the arrow keys go on working.
+                  onMouseDown={event => event.preventDefault()}
+                  onMouseEnter={() => setCommandMenu(menu => menu.active === index ? menu : { ...menu, active: index })}
+                  onClick={() => runCommand(command)}>
+                  <Icon size={15} aria-hidden="true" />
+                  <span className="chat-command-label">{command.label}</span>
+                  <span className="chat-command-id">/{command.id}</span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {editingId && (
+          <div className="chat-editing">
+            <Pencil size={13} aria-hidden="true" />
+            <p role="status">{zh ? '正在编辑上一条提问，发送后会替换原来的回答。' : 'Editing your last question. Sending replaces its answer.'}</p>
+            <button type="button" className="text-link" onClick={cancelEditing}>{zh ? '取消' : 'Cancel'}</button>
+          </div>
+        )}
+        {followUps.length > 0 && !editingId && (
           <div className="chat-context">
-            <button type="button" className="chat-action" disabled={!ready || chat.busy} onClick={() => runAction({ kind: 'hint' })}>
-              <Lightbulb size={14} aria-hidden="true" />{nextHint}
-            </button>
+            {followUps.map(({ id, label, icon: Icon, run }) => (
+              <button key={id} type="button" className="chat-action" data-action={id} disabled={cannotSend} onClick={run}>
+                <Icon size={14} aria-hidden="true" />{label}
+              </button>
+            ))}
           </div>
         )}
         <div className="chat-input-row">
+          <button type="button" className="chat-commands-button" disabled={!ready || !commands.length}
+            aria-label={zh ? '快捷指令' : 'Commands'} title={zh ? '快捷指令（输入 /）' : 'Commands (type /)'}
+            aria-haspopup="listbox" aria-expanded={shownCommands.length > 0}
+            onMouseDown={event => event.preventDefault()}
+            onClick={() => {
+              setCommandMenu(shownCommands.length ? { forced: false, dismissed: draft, active: 0 } : { forced: true, dismissed: null, active: 0 });
+              input.current?.focus();
+            }}>
+            <SquareSlash size={16} aria-hidden="true" />
+          </button>
           <textarea
             ref={input}
             rows={1}
@@ -740,10 +1034,46 @@ export function ChatPanel({
             disabled={!ready}
             aria-label={zh ? '向 AI 提问' : 'Ask AI a question'}
             placeholder={zh ? '输入问题，Enter 发送' : 'Ask a question, Enter to send'}
-            onChange={event => setDraft(event.target.value)}
+            aria-autocomplete="list"
+            aria-controls={shownCommands.length ? commandListId : undefined}
+            aria-activedescendant={activeCommandId}
+            onChange={event => {
+              setDraft(event.target.value);
+              setCommandMenu(menu => menu.forced || menu.dismissed !== null || menu.active ? closedCommandMenu : menu);
+            }}
+            // Away from the field the list has no keyboard, so it closes; it returns with the focus.
+            onBlur={() => setCommandMenu(menu => shownCommands.length ? { forced: false, dismissed: draft, active: 0 } : menu)}
+            onFocus={() => setCommandMenu(menu => menu.dismissed !== null ? closedCommandMenu : menu)}
             onKeyDown={event => {
+              const composing = event.nativeEvent.isComposing || event.keyCode === 229;
+              if (shownCommands.length && !composing) {
+                const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+                if (step) {
+                  event.preventDefault();
+                  setCommandMenu(menu => ({ ...menu, active: (activeCommand + step + shownCommands.length) % shownCommands.length }));
+                  return;
+                }
+                if ((event.key === 'Enter' && !event.shiftKey) || event.key === 'Tab') {
+                  event.preventDefault();
+                  runCommand(shownCommands[activeCommand]);
+                  return;
+                }
+                if (event.key === 'Escape') {
+                  // Esc closes the innermost thing first: the list, then an edit, then the panel.
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setCommandMenu({ forced: false, dismissed: draft, active: 0 });
+                  return;
+                }
+              }
+              if (event.key === 'Escape' && editingId && !composing) {
+                event.preventDefault();
+                event.stopPropagation();
+                cancelEditing();
+                return;
+              }
               // Enter confirms an IME candidate first; only a plain Enter sends.
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+              if (event.key === 'Enter' && !event.shiftKey && !composing) {
                 event.preventDefault();
                 ask(draft);
               }
@@ -759,10 +1089,19 @@ export function ChatPanel({
           />
           {chat.busy
             ? <button type="button" className="chat-send" aria-label={zh ? '停止回答' : 'Stop answering'} onClick={chat.stop}><Square size={14} aria-hidden="true" /></button>
-            : <button type="submit" className="chat-send" aria-label={zh ? '发送' : 'Send'} disabled={!ready || !draft.trim()}><ArrowUp size={16} aria-hidden="true" /></button>}
+            // The field keeps focus on a press, so a command being typed is still listed when the click lands.
+            : <button type="submit" className="chat-send" aria-label={zh ? '发送' : 'Send'} disabled={!ready || !draft.trim()}
+              onMouseDown={event => event.preventDefault()}><ArrowUp size={16} aria-hidden="true" /></button>}
         </div>
         <div className="chat-composer-controls">
           <WritePermission lang={lang} dataAccess={dataAccess} />
+          {draft.length >= CHAT_MAX_MESSAGE_CHARS * COUNTER_FROM && (
+            <span className="chat-counter" data-full={draft.length >= CHAT_MAX_MESSAGE_CHARS ? true : undefined}
+              role={draft.length >= CHAT_MAX_MESSAGE_CHARS ? 'status' : undefined}
+              title={zh ? '单条消息的字数上限' : 'Length limit of one message'}>
+              {draft.length.toLocaleString(zh ? 'zh-CN' : 'en-US')} / {CHAT_MAX_MESSAGE_CHARS.toLocaleString(zh ? 'zh-CN' : 'en-US')}
+            </span>
+          )}
           {provider && status && <ChatModelPicker key={chat.current.key} lang={lang} popover={modelPicker} busy={chat.busy}
             providers={status.providers ?? []} active={selection ?? { provider, model: status.model, reasoningEffort: getDefaultReasoningEffort(provider, status.model) }}
             hasHistory={!empty} hasProblem={Boolean(problem)} onSettings={onOpenAiSettings}
