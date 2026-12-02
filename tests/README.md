@@ -2,7 +2,7 @@
 
 ## 1.6.0 verification
 
-`chat` covers the chat stream, read tools, confirmed and automatic changes, all-or-nothing undo and stored conversations in `chat_threads`. `web-chat` covers the panel, per-conversation model choice, the move from browser storage and the practice chat and note panel. `chat` also checks that conversations stay out of migration files and the sync content hash, `migration-bundle` requires every table to be either migrated or device-local, and `openai-oauth` keeps ChatGPT sign-in state out of exports. The macOS native job also runs `practice-browser.e2e.mjs` against a stand-in problem site. See [release verification](../docs/status.md) for the latest results.
+`chat` covers the chat stream, read tools, confirmed and automatic changes, all-or-nothing undo and stored conversations in `chat_threads`. `web-chat` covers the panel, per-conversation model choice, the move from browser storage, the practice chat and note panel, slash commands, editing the last question, follow-ups, History search, scroll following and code colouring. `chat` also checks that conversations stay out of migration files and the sync content hash, `migration-bundle` requires every table to be either migrated or device-local, and `openai-oauth` keeps ChatGPT sign-in state out of exports. The macOS native job also runs `practice-browser.e2e.mjs` against a stand-in problem site. See [release verification](../docs/status.md) for the latest results.
 
 ## 1.5.0 verification
 

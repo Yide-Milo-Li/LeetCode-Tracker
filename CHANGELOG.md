@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- Read long AI answers from the start: the chat follows a streaming answer until its question reaches the top, then holds, with a button back to the newest text.
+- Add chat commands behind `/` (next hint, worked example, complexity, recall quiz, practice review, similar problems, copy or clear the conversation) and follow-up buttons after an answer about a problem.
+- Edit the last typed question and ask it again, copy a question or a whole conversation as Markdown, and search a long chat History.
+- Colour code in answers for common interview languages, keep code lines unwrapped, and name the model or local lookup behind each answer.
+
 ## [1.6.0]
 
 - Add an AI chat with one conversation per problem, graded hints, attempt reviews, tracker lookups, and practice, note, favorite and goal-list changes that are confirmed or applied automatically and can be undone. Choose the provider and model per conversation.

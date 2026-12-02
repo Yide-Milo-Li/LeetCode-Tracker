@@ -368,6 +368,62 @@ html.dark .chat-panel {
 .chat-thread-menu:has(.chat-clear-feedback[data-visible]) {
   scroll-padding-top: 44px;
 }
+.chat-history-search {
+  flex-shrink: 0;
+  width: 100%;
+  min-height: 32px;
+  margin-bottom: 2px;
+  padding: 4px 10px;
+  font-size: 13px;
+}
+/* A short confirmation, such as a finished copy. Always present so the status is announced. */
+.chat-notice {
+  margin: 0;
+}
+.chat-notice[data-visible] {
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--muted-surface);
+  font-size: 13px;
+}
+
+/* The log and the button that floats over its lower edge. */
+.chat-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.chat-jump {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  translate: -50% 0;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--text-main);
+  box-shadow: 0 0 0 1px var(--border-color), 0 4px 16px rgba(30, 38, 27, 0.12);
+  animation: chat-jump-in 180ms var(--spring-tactile);
+  transition: background var(--fast) ease;
+}
+.chat-jump:hover {
+  background: var(--muted-surface);
+}
+html.dark .chat-jump,
+html.dark .chat-commands {
+  box-shadow: 0 0 0 1px var(--border-color), 0 4px 16px rgba(0, 0, 0, 0.32);
+}
+@keyframes chat-jump-in {
+  from {
+    opacity: 0;
+    translate: -50% 6px;
+  }
+}
 
 .chat-log {
   flex: 1;
@@ -398,6 +454,30 @@ html.dark .chat-panel {
   font-size: 14px;
   line-height: 1.6;
 }
+.chat-empty-intro h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 620;
+  line-height: 1.4;
+}
+.chat-empty-intro p {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 13.5px;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+.chat-empty > .chat-empty-keys {
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.9;
+}
+.chat-empty-keys kbd {
+  margin-inline: 1px;
+  padding: 2px 5px;
+  font-size: 11px;
+  box-shadow: none;
+}
 .chat-data-note summary,
 .chat-preset summary {
   cursor: pointer;
@@ -415,6 +495,9 @@ html.dark .chat-panel {
   list-style: none;
 }
 .chat-suggestions button {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
   width: 100%;
   padding: 9px 12px;
   border: 1px solid var(--border-color);
@@ -432,18 +515,49 @@ html.dark .chat-panel {
   border-color: var(--outline);
   background: var(--muted-surface);
 }
+.chat-suggestions svg {
+  flex-shrink: 0;
+  margin-top: 3px;
+  color: var(--text-muted);
+  transition: color var(--fast) ease;
+}
+.chat-suggestions button:hover svg {
+  color: var(--primary);
+}
 
 .chat-entry {
   min-width: 0;
 }
+/* The row spans the log so its actions, to the left of the bubble, stay reachable from it. */
 .chat-entry-user {
-  align-self: flex-end;
-  max-width: 86%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 2px;
+}
+.chat-bubble {
+  min-width: 0;
+  max-width: 84%;
   padding: 8px 12px;
   border-radius: var(--radius-lg) var(--radius-lg) 4px var(--radius-lg);
   background: var(--selected);
 }
-.chat-entry-user p {
+.chat-entry-user[data-editing] .chat-bubble {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.chat-question-actions {
+  display: flex;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity var(--fast) ease;
+}
+.chat-entry-user:hover .chat-question-actions,
+.chat-question-actions:focus-within,
+.chat-entry-user[data-editing] .chat-question-actions {
+  opacity: 1;
+}
+.chat-bubble p {
   margin: 0;
   font-size: 14px;
   line-height: 1.55;
@@ -508,7 +622,43 @@ html.dark .chat-panel {
   margin-bottom: 0;
 }
 .notes-preview-pane.chat-answer pre {
+  max-height: none;
   overflow-x: auto;
+  overflow-wrap: normal;
+  white-space: pre;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-color) transparent;
+}
+.notes-preview-pane.chat-answer pre code {
+  overflow-wrap: inherit;
+  white-space: inherit;
+}
+/* Syntax colours stay within the palette: sage for keywords, amber for literals, muted for comments. */
+.notes-preview-pane.chat-answer .code-keyword {
+  color: var(--primary);
+  font-weight: 600;
+}
+.notes-preview-pane.chat-answer :is(.code-string, .code-number) {
+  color: var(--warning);
+}
+.notes-preview-pane.chat-answer .code-comment {
+  color: var(--text-muted);
+}
+/* Text is still arriving: a caret after the last line of prose. */
+.notes-preview-pane.chat-answer[data-streaming] > :is(p, h1, h2, h3, h4, h5, h6):last-child::after {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-inline-start: 3px;
+  vertical-align: -0.15em;
+  background: var(--primary);
+  animation: chat-caret 1s steps(2, jump-none) infinite;
+}
+@keyframes chat-caret {
+  to {
+    opacity: 0;
+  }
 }
 /* Inline code wraps inside the narrow column; fenced blocks keep their lines and scroll. */
 .notes-preview-pane.chat-answer :not(pre) > code {
@@ -529,6 +679,7 @@ html.dark .chat-panel {
   margin: 4px 0 0 -6px;
 }
 .chat-entry-foot .btn-icon,
+.chat-question-actions .btn-icon,
 .notes-code-copy.btn-icon {
   width: 28px;
   height: 28px;
@@ -537,11 +688,24 @@ html.dark .chat-panel {
   border-radius: 6px;
 }
 .chat-entry-foot .btn-icon:hover:not(:disabled),
+.chat-question-actions .btn-icon:hover:not(:disabled),
 .notes-code-copy.btn-icon:hover:not(:disabled) {
   transform: none;
 }
 .chat-entry-foot .chat-action {
   margin-left: 4px;
+}
+/* Who wrote the answer, set apart from what can be done with it. */
+.chat-answered-by {
+  min-width: 0;
+  align-self: center;
+  margin-inline-start: auto;
+  padding-inline-start: 8px;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .chat-sources > summary {
   width: fit-content;
@@ -574,6 +738,16 @@ html.dark .chat-panel {
 .notes-code-block:has(.notes-code-copy) .notes-code-language {
   right: 40px;
   top: 10px;
+}
+/* In an answer the code keeps its lines, so the label gets a row of its own above them. */
+.notes-preview-pane.chat-answer .notes-code-block:has(.notes-code-language) pre {
+  padding-top: 30px;
+}
+.notes-preview-pane.chat-answer .notes-code-block .notes-code-language {
+  left: 12px;
+  right: auto;
+  top: 9px;
+  letter-spacing: 0.04em;
 }
 
 /* A change the AI proposed. It reads as a form to sign off, so it is boxed and set apart from
@@ -732,6 +906,10 @@ html.dark .chat-panel {
   font-size: 14px;
   animation: chat-thinking 1.4s ease-in-out infinite;
 }
+.chat-elapsed {
+  margin-inline-start: 8px;
+  font-variant-numeric: tabular-nums;
+}
 /* A lookup after some text has already arrived: the same signal, as a line under that text. */
 .chat-reading {
   margin-top: 8px;
@@ -744,6 +922,7 @@ html.dark .chat-panel {
 }
 
 .chat-composer {
+  position: relative;
   padding: 10px 12px 12px;
   border-top: 1px solid var(--border-color);
   background: var(--muted-surface);
@@ -760,6 +939,22 @@ html.dark .chat-panel {
 }
 .chat-permissions {
   font-size: 13px;
+}
+.chat-counter {
+  align-self: center;
+  margin-inline-start: auto;
+  padding-inline: 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.chat-counter[data-full] {
+  color: var(--warning);
+  font-weight: 600;
+}
+.chat-counter + .chat-model-trigger {
+  margin-inline-start: 0;
 }
 .chat-permissions[open] {
   width: 100%;
@@ -975,6 +1170,108 @@ html.dark .chat-panel {
   gap: 6px;
   margin-bottom: 8px;
 }
+/* Commands, listed above the field while one is being typed. The field keeps the focus. */
+.chat-commands {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: calc(100% + 6px);
+  z-index: 2;
+  max-height: min(300px, 50vh);
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  list-style: none;
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--border-color), 0 4px 16px rgba(30, 38, 27, 0.1);
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-color) transparent;
+}
+.chat-commands [role='option'] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 13.5px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.chat-commands [role='option'] svg {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+.chat-commands [aria-selected='true'] {
+  background: var(--selected);
+}
+.chat-commands [aria-selected='true'] svg {
+  color: var(--primary);
+}
+.chat-commands [aria-disabled='true'] {
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+.chat-command-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-command-id {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+.chat-commands-button {
+  width: 28px;
+  height: 32px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  margin-inline: -6px -2px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  transition:
+    background var(--fast) ease,
+    color var(--fast) ease;
+}
+.chat-commands-button:hover:not(:disabled),
+.chat-commands-button[aria-expanded='true'] {
+  background: var(--muted-surface);
+  color: var(--text-main);
+}
+.chat-commands-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+/* The field holds an earlier question; sending replaces it. */
+.chat-editing {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.chat-editing svg {
+  flex-shrink: 0;
+}
+.chat-editing p {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+.chat-editing .text-link {
+  flex-shrink: 0;
+  padding: 0;
+  font-size: inherit;
+}
 .chat-input-row {
   display: flex;
   align-items: flex-end;
@@ -1039,7 +1336,9 @@ html.dark .chat-panel {
 
 @media (prefers-reduced-motion: reduce) {
   .chat-panel,
-  .chat-thinking {
+  .chat-thinking,
+  .chat-jump,
+  .notes-preview-pane.chat-answer[data-streaming] > :last-child::after {
     animation: none;
   }
   .chat-launcher,
