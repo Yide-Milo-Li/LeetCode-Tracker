@@ -254,6 +254,146 @@ describe('Practice & Progress API Endpoints', () => {
       assert.equal(store.getProgressSnapshotHistory('q1').length, 2);
     });
 
+    it('rejects invalid counts and blank results without blocking valid progress in the same batch', async t => {
+      const { app, db, store } = await setupTestApp();
+      t.after(async () => { await app.close(); db.close(); });
+      const row = { frontendId: '1', lastSubmitted: '2026-04-11', lastResult: 'Accepted' };
+      const invalid = ['-2', '1.5', '2 of 3', 2.5, Number.MAX_SAFE_INTEGER + 1].map(submissions => ({ ...row, submissions }));
+      const candidates = [...invalid, { ...row, lastResult: ' ', submissions: 1 }, { ...row, lastResult: '', submissions: 2 },
+        { ...row, frontendId: '2', submissions: '1,234 submissions' }, { ...row, frontendId: '404', submissions: 1 }];
+      const preview = await app.inject({ method: 'POST', url: '/api/v1/progress-imports/preview', payload: { candidates } });
+      assert.equal(preview.statusCode, 200);
+      const batch = preview.json();
+      assert.deepEqual(batch.errors.map((error: { index: number }) => error.index), [0, 1, 2, 3, 4, 5, 6]);
+      const committed = await app.inject({ method: 'POST', url: '/api/v1/progress-imports', payload: { previewId: batch.previewId } });
+      assert.equal(committed.statusCode, 200);
+      assert.deepEqual(committed.json().errors.slice(0, -1), batch.errors);
+      assert.equal(committed.json().errors.at(-1).index, 8);
+      assert.match(committed.json().errors.at(-1).message, /#404/);
+      assert.equal(store.getProgressSnapshot('q1'), null);
+      assert.equal(store.getProgressSnapshot('q2')?.totalSubmissions, 1234);
+
+      // A previous build could persist both bad values. The detail form must still
+      // be able to show and repair that row without silently guessing a submission count.
+      db.prepare("UPDATE progress_snapshots SET total_submissions=2.5, last_result='' WHERE question_id='q2'").run();
+      const path = '/api/v1/progress-snapshots/q2';
+      assert.equal((await app.inject(path)).json().totalSubmissions, 2.5);
+      const patch = (payload: object) => app.inject({ method: 'PATCH', url: path, payload });
+      assert.equal((await patch({ totalSubmissions: 12 })).statusCode, 400);
+      assert.equal((await patch({ totalSubmissions: 12, lastResult: 'Accepted' })).statusCode, 200);
+      assert.equal((await app.inject(path)).json().totalSubmissions, 12);
+    });
+
+    it('requires consent to move a precise submission backwards within the same day', async t => {
+      const { app, db, store } = await setupTestApp();
+      t.after(async () => { await app.close(); db.close(); });
+      const row = { frontendId: '1', lastSubmitted: '2026-04-11T20:00:00Z', lastResult: 'Accepted', submissions: 2 };
+      const prepare = async (lastSubmitted: string, submissions: number, lastResult = row.lastResult) => (await app.inject({
+        method: 'POST', url: '/api/v1/progress-imports/preview', payload: { candidates: [{ ...row, lastSubmitted, submissions, lastResult }] },
+      })).json();
+      const commit = (previewId: string, confirmedFrontendIds?: string[]) => app.inject({
+        method: 'POST', url: '/api/v1/progress-imports', payload: { previewId, confirmedFrontendIds },
+      });
+      await commit((await prepare(row.lastSubmitted, 2)).previewId);
+      const older = await prepare('2026-04-11T15:00:00+04:00', 3);
+      assert.equal(older.items[0].conflictType, 'older_date');
+      assert.equal((await commit(older.previewId)).statusCode, 400);
+      assert.equal(store.getProgressSnapshot('q1')?.version, 1);
+      assert.equal((await commit(older.previewId, ['1'])).json().updatedCount, 1);
+      const newer = await prepare('2026-04-11T12:00:00Z', 4);
+      assert.equal(newer.items[0].action, 'update');
+      assert.equal((await commit(newer.previewId)).json().updatedCount, 1);
+
+      // Existing rows can contain an offset-bearing timestamp as entered in the correction form.
+      await store.updateProgressSnapshot('q1', { lastSubmittedAt: '2026-04-12T00:30:00+10:00' });
+      assert.equal((await prepare('2026-04-11T14:30:00Z', 4)).items[0].action, 'unchanged');
+      assert.equal((await prepare('2026-04-11T14:30:00Z', 4, 'Wrong Answer')).items[0].conflictType, 'conflicting_result_same_date_count');
+      assert.equal((await prepare('2026-04-11T15:30:00Z', 5)).items[0].action, 'update');
+    });
+
+    it('preserves independent snapshot successes and their time zones across corrections', async t => {
+      const { app, db, store } = await setupTestApp();
+      t.after(async () => { await app.close(); db.close(); });
+      const zone = 'America/New_York';
+      const observe = async (date: string, result: string, count: number) => {
+        const batch = store.previewProgressImport({ sourceTimezone: zone, candidates: [
+          { frontendId: '1', lastSubmitted: date, lastResult: result, submissions: count },
+        ] });
+        await store.commitProgressImport(batch.previewId, batch);
+      };
+      const patch = (payload: object) => app.inject({ method: 'PATCH', url: '/api/v1/progress-snapshots/q1', payload });
+      const successes = () => db.prepare("SELECT event_time, source_timezone FROM snapshot_successes WHERE question_id='q1' ORDER BY version")
+        .all().map(row => [row.event_time, row.source_timezone]);
+      await observe('2026-04-09', 'Accepted', 1);
+      await observe('2026-04-10', 'Accepted', 2);
+      await observe('2026-04-11', 'Wrong Answer', 3);
+      const initial = [['2026-04-09', zone], ['2026-04-10', zone]];
+      assert.deepEqual(successes(), initial);
+      // The renderer also sends the displayed time and result when only the count was edited.
+      const corrected = await patch({ lastSubmittedAt: '2026-04-11', timePrecision: 'date', lastResult: 'Wrong Answer', totalSubmissions: 4 });
+      assert.equal(corrected.json().hasAccepted, true);
+      assert.deepEqual(successes(), initial);
+      assert.equal(db.prepare("SELECT source_timezone AS zone FROM progress_snapshots WHERE question_id='q1'").get()?.zone, zone);
+      await patch({ lastResult: 'Accepted' });
+      await patch({ totalSubmissions: 5 });
+      assert.deepEqual(successes(), [...initial, ['2026-04-11', zone]]);
+      await patch({ lastSubmittedAt: '2026-04-12' });
+      assert.deepEqual(successes(), [...initial, ['2026-04-12', zone]]);
+      assert.equal((await patch({ lastResult: 'Wrong Answer' })).json().hasAccepted, true);
+      assert.deepEqual(successes(), initial);
+      assert.match((await app.inject('/api/v1/export/markdown/1')).body, /^status: Solved$/m);
+      await store.revokeProgressSnapshot('q1');
+      assert.deepEqual(successes(), []);
+    });
+
+    it('rejects stale corrections and revocations even after reactivation and accepts legacy unversioned writes', async t => {
+      const { app, db, store } = await setupTestApp();
+      t.after(async () => { await app.close(); db.close(); });
+      const row = { frontendId: '1', lastSubmitted: '2026-04-11', lastResult: 'Accepted', submissions: 2 };
+      const observe = async () => {
+        const preview = store.previewProgressImport({ candidates: [row] });
+        await store.commitProgressImport(preview.previewId, preview);
+      };
+      await observe();
+      const url = '/api/v1/progress-snapshots/1?by=frontendId';
+      const patch = (payload: object) => app.inject({ method: 'PATCH', url, payload });
+      const remove = (payload: object) => app.inject({ method: 'DELETE', url, payload });
+      assert.equal((await patch({ lastSubmittedAt: '2026-02-31' })).statusCode, 400);
+      assert.equal((await remove({ expectedVersion: 'bad' })).statusCode, 400);
+      const concurrent = await Promise.all([4, 5].map(totalSubmissions => patch({ totalSubmissions, expectedVersion: 1 })));
+      assert.deepEqual(concurrent.map(res => res.statusCode).sort(), [200, 409]);
+      assert.equal((await remove({ expectedVersion: 2 })).statusCode, 200);
+      await observe();
+      for (const response of [await patch({ totalSubmissions: 99, expectedVersion: 2 }), await remove({ expectedVersion: 2 })]) {
+        assert.equal(response.statusCode, 409);
+        assert.equal(response.json().error, 'SNAPSHOT_VERSION_MISMATCH');
+      }
+      assert.equal(store.getProgressSnapshot('q1')?.totalSubmissions, 2);
+      assert.equal(store.getProgressSnapshotHistory('q1').length, 4);
+      assert.equal((await patch({ totalSubmissions: 6 })).json().version, 5);
+      assert.equal((await app.inject({ method: 'DELETE', url })).json().version, 6);
+    });
+
+    it('exports the complete manual history and review stage in a single Markdown download', async t => {
+      const { app, db, store } = await setupTestApp();
+      t.after(async () => { await app.close(); db.close(); });
+      const records = Array.from({ length: 102 }, (_, i) => ({
+        questionFrontendId: '1', practicedAt: new Date(Date.UTC(2026, 0, 1 + i)).toISOString(), completed: i === 0, notes: 'Attempt ' + i,
+      }));
+      const created = await store.createPracticeRecords(records);
+      await store.revokePracticeRecord(created[101].record.id);
+      db.prepare('INSERT INTO problem_review_state VALUES (?, ?, ?)').run('q1', JSON.stringify({ stage: 2 }), store.getPracticeRevision());
+      const direct = await app.inject('/api/v1/export/markdown/1?lang=en');
+      assert.equal(direct.statusCode, 200);
+      assert.match(direct.body, /^status: Solved$/m);
+      assert.match(direct.body, /^total_practices: 101$/m);
+      assert.match(direct.body, /^review_stage: 2$/m);
+      assert.match(direct.body, /Attempt 0 \|/);
+      assert.doesNotMatch(direct.body, /Attempt 101 \|/);
+      assert.equal(direct.body, store.generateKnowledgeFiles('practiced', 'en').find(file => file.name.endsWith('two-sum.md'))?.content);
+      assert.equal((await app.inject('/api/v1/export/markdown/missing')).statusCode, 404);
+    });
+
     it('exports the same scoped problems and active success evidence across Markdown and Notion', async t => {
       const { store, app, db } = await setupTestApp();
       t.after(async () => { await app.close(); db.close(); });

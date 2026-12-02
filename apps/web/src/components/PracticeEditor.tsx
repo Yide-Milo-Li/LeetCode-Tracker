@@ -161,7 +161,7 @@ export function PracticeEditor({
     draft?.completed ?? record?.completed ?? recovered?.completed ?? true,
   );
   const [outcome, setOutcome] = useState<'independent' | 'assisted' | 'unsolved' | null>(
-    draft?.outcome ?? record?.outcome ?? null,
+    draft?.outcome !== undefined ? draft.outcome : record?.outcome ?? recovered?.outcome ?? null,
   );
 
   function handleCompletedChange(nextCompleted: boolean) {

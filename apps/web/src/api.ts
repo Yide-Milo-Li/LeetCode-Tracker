@@ -370,10 +370,10 @@ const progressApi = {
     });
   },
 
-  revokeProgressSnapshot(id: string, reason?: string, by?: SnapshotIdKind): Promise<ProgressSnapshot> {
+  revokeProgressSnapshot(id: string, reason?: string, by?: SnapshotIdKind, expectedVersion?: number): Promise<ProgressSnapshot> {
     return request<ProgressSnapshot>(snapshotPath(id, by), {
       method: 'DELETE',
-      body: JSON.stringify({ reason }),
+      body: JSON.stringify({ reason, expectedVersion }),
     });
   },
 

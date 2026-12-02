@@ -7,7 +7,6 @@ import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { isEventTime } from '../../contracts/src/time.ts';
 import {
-  progressSnapshotSchema,
   updateProgressSnapshotSchema,
   progressImportPreviewRequestSchema,
   progressImportSummarySchema,
@@ -46,7 +45,7 @@ export function getProgressSnapshot(
       `
     SELECT
       ps.question_id, ps.last_submitted_at, ps.time_precision, ps.last_result,
-      ps.total_submissions, ps.has_accepted, ps.source, ps.version, ps.status, ps.updated_at,
+      CAST(ps.total_submissions AS REAL) AS total_submissions, ps.has_accepted, ps.source, ps.version, ps.status, ps.updated_at,
       p.frontend_question_id, p.title as problem_title, p.difficulty
     FROM progress_snapshots ps
     JOIN problems p ON ps.question_id = p.question_id
@@ -73,7 +72,9 @@ export function getProgressSnapshot(
 
   if (!row) return null;
 
-  return progressSnapshotSchema.parse({
+  // Older imports could store a fractional count or a blank result. Show the
+  // recorded values so the user can correct or revoke that exact version.
+  return {
     questionId: row.question_id,
     questionFrontendId: row.frontend_question_id,
     problemTitle: row.problem_title,
@@ -87,7 +88,7 @@ export function getProgressSnapshot(
     version: row.version,
     status: row.status,
     updatedAt: row.updated_at,
-  });
+  };
 }
 
 /**
@@ -114,7 +115,7 @@ export function queryProgressSnapshots(
       `
     SELECT
       ps.question_id, ps.last_submitted_at, ps.time_precision, ps.last_result,
-      ps.total_submissions, ps.has_accepted, ps.source, ps.version, ps.status, ps.updated_at,
+      CAST(ps.total_submissions AS REAL) AS total_submissions, ps.has_accepted, ps.source, ps.version, ps.status, ps.updated_at,
       p.frontend_question_id, p.title as problem_title, p.difficulty
     FROM progress_snapshots ps
     JOIN problems p ON ps.question_id = p.question_id
@@ -176,32 +177,40 @@ export function updateProgressSnapshotTransaction(
     correction: boolean,
     now: number
   ) => void,
-  incrementPracticeRevisionFn: () => number,
-  defaultTimezone: string | null
+  incrementPracticeRevisionFn: () => number
 ): void {
   const validated = updateProgressSnapshotSchema.parse(input);
   const now = Date.now();
-  const lastSubmittedAt = validated.lastSubmittedAt ?? existing.lastSubmittedAt;
   const timePrecision = validated.timePrecision ?? existing.timePrecision;
-
-  if (!isEventTime(lastSubmittedAt, timePrecision)) {
-    throw new Error('Invalid event date, precision or UTC offset');
+  const submittedAt = validated.lastSubmittedAt ?? existing.lastSubmittedAt;
+  if (!isEventTime(submittedAt, timePrecision)) {
+    throw new SnapshotWriteError('INVALID_REQUEST', 'Invalid event date, precision or UTC offset.');
   }
+  const sameTime = sameEventTime(existing, { lastSubmittedAt: submittedAt, timePrecision });
+  const lastSubmittedAt = sameTime ? existing.lastSubmittedAt : submittedAt;
 
-  const lastResult = validated.lastResult ?? existing.lastResult;
-  const totalSubmissions =
-    validated.totalSubmissions !== undefined
-      ? validated.totalSubmissions
-      : existing.totalSubmissions;
+  const lastResult = validated.lastResult?.trim() ?? existing.lastResult;
+  const totalSubmissions = validated.totalSubmissions ?? existing.totalSubmissions;
+  if (!lastResult.trim() || !Number.isSafeInteger(totalSubmissions) || totalSubmissions < 0) {
+    throw new SnapshotWriteError('INVALID_REQUEST', 'Enter a result and a non-negative whole submission count.');
+  }
   const newVersion = existing.version + 1;
-  const hasAccepted =
-    lastResult === 'Accepted'
-      ? 1
-      : validated.lastResult !== undefined
-        ? 0
-        : existing.hasAccepted
-          ? 1
-          : 0;
+  const previousZone = db.prepare('SELECT source_timezone FROM progress_snapshots WHERE question_id=?')
+    .get(existing.questionId)!.source_timezone as string | null;
+  const zone = validated.sourceTimezone === undefined ? previousZone : validated.sourceTimezone;
+  const evidenceChanged = !sameTime || lastResult !== existing.lastResult || zone !== previousZone;
+  let hasAccepted = existing.hasAccepted;
+  if (evidenceChanged) {
+    if (existing.lastResult === 'Accepted') {
+      // Count-only versions do not create evidence. Replace just the success
+      // for the edited observation, retaining earlier independently observed days.
+      db.prepare(`DELETE FROM snapshot_successes WHERE question_id=? AND version=(
+        SELECT MAX(version) FROM snapshot_successes WHERE question_id=? AND event_time=? AND precision=?
+      )`).run(existing.questionId, existing.questionId, existing.lastSubmittedAt, existing.timePrecision);
+      hasAccepted = Boolean(db.prepare('SELECT 1 FROM snapshot_successes WHERE question_id=? LIMIT 1').get(existing.questionId));
+    }
+    hasAccepted = hasAccepted || lastResult === 'Accepted';
+  }
 
   db.prepare(
     `
@@ -220,22 +229,15 @@ export function updateProgressSnapshotTransaction(
     timePrecision,
     lastResult,
     totalSubmissions,
-    hasAccepted,
+    Number(hasAccepted),
     newVersion,
     now,
     existing.questionId
   );
 
-  recordSnapshotSuccessFn(
-    existing.questionId,
-    newVersion,
-    lastSubmittedAt,
-    timePrecision,
-    lastResult,
-    validated.sourceTimezone ?? defaultTimezone,
-    true,
-    now
-  );
+  if (evidenceChanged) {
+    recordSnapshotSuccessFn(existing.questionId, newVersion, lastSubmittedAt, timePrecision, lastResult, zone, false, now);
+  }
   db.prepare(insertSnapshotVersion).run(randomUUID(), null, validated.reason || 'manual_correction', existing.questionId);
   incrementPracticeRevisionFn();
 }
@@ -283,7 +285,7 @@ export function getProgressSnapshotHistory(
     SELECT
       id, question_id as questionId, version, last_submitted_at as lastSubmittedAt,
       time_precision as timePrecision, last_result as lastResult,
-      total_submissions as totalSubmissions, source, status,
+      CAST(total_submissions AS REAL) as totalSubmissions, source, status,
       recorded_at as recordedAt, import_id as importId, reason
     FROM progress_snapshot_history
     WHERE question_id = ?
@@ -295,9 +297,16 @@ export function getProgressSnapshotHistory(
 
 type Observation = ProgressPreviewItem['incomingSnapshot'];
 
+type EventTime = Pick<Observation, 'lastSubmittedAt' | 'timePrecision'>;
+function sameEventTime(a: EventTime, b: EventTime): boolean {
+  if (a.timePrecision !== b.timePrecision) return false;
+  return a.lastSubmittedAt === b.lastSubmittedAt || (a.timePrecision === 'datetime' &&
+    isEventTime(a.lastSubmittedAt, 'datetime') && isEventTime(b.lastSubmittedAt, 'datetime') &&
+    Date.parse(a.lastSubmittedAt) === Date.parse(b.lastSubmittedAt));
+}
+
 function sameObservation(a: Observation, b: Observation): boolean {
-  return a.lastSubmittedAt === b.lastSubmittedAt && a.timePrecision === b.timePrecision
-    && a.lastResult === b.lastResult && a.totalSubmissions === b.totalSubmissions;
+  return sameEventTime(a, b) && a.lastResult === b.lastResult && a.totalSubmissions === b.totalSubmissions;
 }
 
 /** Compare the selected observation to the current row, including when it came from a contradictory group. */
@@ -305,17 +314,21 @@ function compareObservation(current: ProgressSnapshot | null, incoming: Observat
   if (!current) return { action: 'insert' };
   if (current.status === 'revoked') return { action: 'update' };
   if (sameObservation(current, incoming)) return { action: 'unchanged' };
-  const previousDate = current.lastSubmittedAt.slice(0, 10);
-  const incomingDate = incoming.lastSubmittedAt.slice(0, 10);
-  if (incomingDate < previousDate) return {
+  // Preview normalizes incoming instants to UTC. Corrections and older profiles
+  // can retain an explicit offset or an ambiguous local clock.
+  const exact = incoming.timePrecision === 'datetime' && current.timePrecision === 'datetime'
+    && isEventTime(current.lastSubmittedAt, 'datetime');
+  const previous = exact ? new Date(current.lastSubmittedAt).toISOString() : current.lastSubmittedAt.slice(0, 10);
+  const next = exact ? incoming.lastSubmittedAt : incoming.lastSubmittedAt.slice(0, 10);
+  if (next < previous) return {
     action: 'conflict', conflictType: 'older_date',
-    conflictReason: `Incoming submission date (${incomingDate}) is older than current snapshot date (${previousDate}).`,
+    conflictReason: `Incoming submission (${incoming.lastSubmittedAt}) is older than the current snapshot (${current.lastSubmittedAt}).`,
   };
   if (incoming.totalSubmissions < current.totalSubmissions) return {
     action: 'conflict', conflictType: 'decreased_submissions',
     conflictReason: `Incoming submission count (${incoming.totalSubmissions}) is lower than current snapshot (${current.totalSubmissions}).`,
   };
-  if (incomingDate === previousDate && incoming.totalSubmissions === current.totalSubmissions && incoming.lastResult !== current.lastResult) return {
+  if (next.slice(0, 10) === previous.slice(0, 10) && incoming.totalSubmissions === current.totalSubmissions && incoming.lastResult !== current.lastResult) return {
     action: 'conflict', conflictType: 'conflicting_result_same_date_count',
     conflictReason: `Same submission date and count, but differing result ('${incoming.lastResult}' vs '${current.lastResult}').`,
   };
@@ -340,24 +353,27 @@ export function previewProgressImport(
     parsed.resolvedOverrides?.filter((r) => r.confirmOverride).map((r) => r.frontendId) ?? []
   );
 
-  const byFrontendId = new Map<string, Observation[]>();
+  const byFrontendId = new Map<string, { index: number; observation: Observation }[]>();
   const errors: Array<{ index: number; message: string; snippet?: string }> = [];
 
   for (const [idx, c] of parsed.candidates.entries()) {
     try {
+      if (!c.frontendId || c.frontendId.length > 100) throw new Error('Enter a valid problem number.');
       const normDate = normalizeProgressDate(c.lastSubmitted, parsed.batchYear, { now, sourceTimezone });
-      if (c.submissions < 0) {
+      if (!Number.isSafeInteger(c.submissions) || c.submissions < 0) {
         throw new Error(
           `Invalid total submissions: '${c.submissions}'. Must be a non-negative integer.`
         );
       }
+      if (!c.lastResult.trim()) throw new Error('Submission result must not be blank.');
       const group = byFrontendId.get(c.frontendId) ?? [];
-      group.push({
+      const observation = {
         lastSubmittedAt: normDate.dateStr,
         timePrecision: normDate.precision,
         lastResult: c.lastResult.trim(),
         totalSubmissions: c.submissions,
-      });
+      };
+      group.push({ index: idx, observation });
       byFrontendId.set(c.frontendId, group);
     } catch (err) {
       errors.push({
@@ -372,9 +388,9 @@ export function previewProgressImport(
   for (const [frontendId, group] of byFrontendId) {
     const problem = getProblemFn(frontendId, 'frontendId');
     if (!problem) {
-      for (const incomingSnapshot of group) {
+      for (const { index, observation: incomingSnapshot } of group) {
         items.push({
-          frontendId, incomingSnapshot, action: 'error', conflictType: 'unmatched_problem',
+          frontendId, sourceIndex: index, incomingSnapshot, action: 'error', conflictType: 'unmatched_problem',
           error: `Problem '${frontendId}' was not found in the local catalog. Please import it first.`,
           allowedToCommit: false,
         });
@@ -390,7 +406,7 @@ export function previewProgressImport(
       lastResult: current.lastResult, totalSubmissions: current.totalSubmissions,
     };
     const distinct: Observation[] = [];
-    for (const observation of group) {
+    for (const { observation } of group) {
       if (distinct.some(other => sameObservation(other, observation))) {
         items.push({ ...identity, incomingSnapshot: observation, action: 'duplicate', allowedToCommit: false });
       } else {
@@ -431,6 +447,14 @@ export function previewProgressImport(
     items,
     errors,
   };
+}
+
+export class SnapshotWriteError extends Error {
+  readonly code: 'SNAPSHOT_NOT_FOUND' | 'SNAPSHOT_VERSION_MISMATCH' | 'INVALID_REQUEST';
+  constructor(code: SnapshotWriteError['code'], message: string) {
+    super(message);
+    this.code = code;
+  }
 }
 
 export class ProgressImportError extends Error {
@@ -577,7 +601,7 @@ export function commitProgressImportTransaction(
           item.action === 'error'
             ? [
                 {
-                  index,
+                  index: item.sourceIndex ?? index,
                   message: `#${item.frontendId}: ${item.error ?? item.conflictType ?? 'Invalid candidate'}`,
                 },
               ]

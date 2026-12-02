@@ -5,10 +5,11 @@ import {
   geminiFormatRequestSchema,
   progressImportCommitRequestSchema,
   progressImportPreviewRequestSchema,
+  revokeProgressSnapshotSchema,
   updateProgressSnapshotSchema,
 } from '../../../contracts/src/practice.ts';
 import { LLMError } from '../types.ts';
-import { ProgressImportError } from '../../../database/src/store.ts';
+import { ProgressImportError, SnapshotWriteError } from '../../../database/src/store.ts';
 import type { ApplicationContext } from '../context.ts';
 import { fail } from '../errors.ts';
 
@@ -18,6 +19,14 @@ function snapshotSelector({ id, by }: SnapshotParams): { id: string; by?: 'id' |
     return fail(400, { error: 'INVALID_REQUEST', message: 'Select a snapshot by id or frontendId.' });
   }
   return { id, by };
+}
+
+function snapshotWriteFailure(error: unknown): never {
+  if (error instanceof SnapshotWriteError) {
+    const status = { INVALID_REQUEST: 400, SNAPSHOT_NOT_FOUND: 404, SNAPSHOT_VERSION_MISMATCH: 409 }[error.code];
+    return fail(status, { error: error.code, message: error.message });
+  }
+  return fail(500, { error: 'STORAGE_ERROR', message: error instanceof Error ? error.message : String(error) });
 }
 /** Create operations over the owning application's shared context. */
 export function createProgressOperations(context: ApplicationContext) {
@@ -61,28 +70,22 @@ export function createProgressOperations(context: ApplicationContext) {
       const updated = await writeLock.run(() => store.updateProgressSnapshot(id, parseRes.data, by));
       return updated;
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (message.includes('not found')) {
-        return fail(404, { error: 'SNAPSHOT_NOT_FOUND', message });
-      }
-      return fail(500, { error: 'STORAGE_ERROR', message });
+      return snapshotWriteFailure(err);
     }
   };
 
   /** revokeSnapshot: validates input and preserves existing business rules. */
   const revokeSnapshot = async (input: unknown = {}, params: SnapshotParams) => {
     const { id, by } = snapshotSelector(params);
-    const reason = (input as { reason?: string })?.reason || 'manual_revocation';
+    const parsed = revokeProgressSnapshotSchema.safeParse(input ?? {});
+    if (!parsed.success) return fail(400, { error: 'INVALID_REQUEST', message: parsed.error.issues.map(i => i.message).join('; ') });
+    const { reason, expectedVersion } = parsed.data;
 
     try {
-      const revoked = await writeLock.run(() => store.revokeProgressSnapshot(id, reason, by));
+      const revoked = await writeLock.run(() => store.revokeProgressSnapshot(id, reason || undefined, by, expectedVersion));
       return revoked;
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (message.includes('not found or already revoked')) {
-        return fail(404, { error: 'SNAPSHOT_NOT_FOUND', message });
-      }
-      return fail(500, { error: 'STORAGE_ERROR', message });
+      return snapshotWriteFailure(err);
     }
   };
 

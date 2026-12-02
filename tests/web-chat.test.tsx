@@ -29,7 +29,7 @@ const {
   pruneThreads, readThreads, saveCurrentThread, storedThread,
 } = await import('../apps/web/src/chat/chat-threads.ts');
 const { setChatProblem } = await import('../apps/web/src/chat/chat-context.ts');
-const { getChatDataAccess, setChatDataAccess } = await import('../apps/web/src/chat/chat-settings.ts');
+const { getChatDataAccess, setChatDataAccess, setChatWritePermission } = await import('../apps/web/src/chat/chat-settings.ts');
 const { ChatLauncher, LAUNCHER_REST_MS } = await import('../apps/web/src/components/ChatLauncher.tsx');
 const { DEFAULT_CHAT_POSITION, dockAt, dockForPanel, launcherPoint, panelPoint } = await import('../apps/web/src/chat/chat-position.ts');
 
@@ -1841,7 +1841,7 @@ it('lets a proposal be adjusted before confirming and an applied change be taken
     { ...practiceCard, id: 'p4', state: 'applied', undo: { kind: 'unknown' } },
   ]);
   assert.deepEqual(loadChatState().threads.general.entries[0].changes, [
-    { ...practiceCard, state: 'applied', undo: practiceUndo },
+    { ...practiceCard, state: 'applied', undoOutcomeUnknown: true, undo: practiceUndo },
     { ...practiceCard, id: 'p2', state: 'applied', undo: practiceUndo },
     { ...practiceCard, id: 'p3', state: 'pending' },
     { ...practiceCard, id: 'p4', state: 'applied' },
@@ -2053,6 +2053,155 @@ it('keeps conversations another tab stored, both when storing and while open', a
   await waitFor(() => assert.deepEqual(Object.keys(loadChatState().threads).sort(), ['general', 'problem:42']));
   await openHistory();
   assert.ok(screen.getByRole('button', { name: /^#42/ }));
+});
+
+it('keeps a completed conversation when another tab signals during a delayed save', async () => {
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'm' }));
+  const save = api.saveChatThreads;
+  let resume!: () => void;
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  const delayed = mock.method(api, 'saveChatThreads', async (input: Parameters<typeof save>[0]) => {
+    await gate;
+    return save(input);
+  });
+  const requests = serveChat(answer('First answer'), answer('Follow-up answer'));
+  await openPanel();
+  await ask('First question');
+  await waitFor(() => assert.ok(delayed.mock.callCount()));
+  try {
+    const other = problemThread(rain);
+    database.set(other.key, { ...other, usedAt: Date.now(), entries: [
+      { id: 'other', role: 'user', state: 'done', content: 'Other tab' },
+    ] });
+    await act(async () => { window.dispatchEvent(new dom.window.StorageEvent('storage', { key: CHAT_SAVED_KEY })); });
+    assert.ok(screen.queryByText('First answer'));
+  } finally {
+    await act(async () => { resume(); });
+  }
+  await ask('Follow-up question');
+  await screen.findByText('Follow-up answer');
+  assert.deepEqual(requests[1].messages.map(entry => entry.content), ['First question', 'First answer', 'Follow-up question']);
+  assert.deepEqual(loadChatState().threads.general.entries.map(entry => entry.content),
+    ['First question', 'First answer', 'Follow-up question', 'Follow-up answer']);
+  assert.ok(loadChatState().threads['problem:42']);
+});
+
+it('recovers an automatic write receipt when reopened before the answer finishes', async () => {
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'm' }));
+  setChatWritePermission('full');
+  let transport!: ReadableStreamDefaultController<Uint8Array>;
+  let durableAtDispatch = false;
+  globalThis.fetch = async () => {
+    durableAtDispatch = loadChatState().threads.general?.entries.at(-1)?.writeOutcomeUnknown === true;
+    return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+      transport = controller;
+      controller.enqueue(encode([{ type: 'action-applied', action: practiceCard,
+        undo: { kind: 'practices', records: [{ id: 'record', revision: 1 }] } }]));
+    } }));
+  };
+  await openPanel();
+  await ask('Record this attempt automatically');
+  await screen.findByText('Recorded');
+  try {
+    assert.ok(durableAtDispatch);
+    await waitFor(() => assert.equal(loadChatState().threads.general?.entries.at(-1)?.changes?.[0].state, 'applied'));
+    cleanup();
+    await openPanel();
+    await screen.findByText('Recorded');
+    assert.ok(screen.getByRole('button', { name: 'Undo' }));
+    assert.equal(screen.queryByRole('button', { name: 'Ask again' }), null);
+    assert.equal(screen.queryByRole('button', { name: 'Edit and ask again' }), null);
+  } finally {
+    await act(async () => { transport.close(); });
+  }
+});
+
+it('retries an automatic-write question only after its history can be saved', async () => {
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'm' }));
+  setChatWritePermission('full');
+  const save = api.saveChatThreads;
+  let offline = true;
+  mock.method(api, 'saveChatThreads', async (input: Parameters<typeof save>[0]) => {
+    if (offline) throw new Error('Unavailable storage');
+    return save(input);
+  });
+  const requests = serveChat(answer('Resumed'));
+  await openPanel();
+  await ask('Record an attempt');
+  const retry = await screen.findByRole('button', { name: 'Try again' });
+  assert.equal(requests.length, 0);
+  offline = false;
+  await act(async () => { fireEvent.click(retry); });
+  await screen.findByText('Resumed');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(loadChatState().threads.general.entries.map(entry => entry.content), ['Record an attempt', 'Resumed']);
+});
+
+it('can retry saving a completed conversation without repeating the question', async () => {
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'm' }));
+  const save = api.saveChatThreads;
+  let offline = true;
+  mock.method(api, 'saveChatThreads', async (input: Parameters<typeof save>[0]) => {
+    if (offline) throw new Error('Storage unavailable');
+    return save(input);
+  });
+  const requests = serveChat(answer('Completed answer'));
+  await openPanel();
+  await ask('Last question');
+  const retry = await screen.findByRole('button', { name: 'Retry saving history' });
+  assert.equal(loadChatState().threads.general, undefined);
+  offline = false;
+  await act(async () => { fireEvent.click(retry); });
+  cleanup();
+  await openPanel();
+  await screen.findByText('Completed answer');
+  assert.equal(requests.length, 1);
+});
+
+it('reports an unknown undo after SQLite revokes a record and the receipt is lost', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { CatalogStore } = await import('../packages/database/src/store.ts');
+  const { buildApp } = await import('../apps/server/src/app.ts');
+  const db = new DatabaseSync(':memory:');
+  const store = new CatalogStore(db, { skipBackup: true });
+  const app = await buildApp({ store, disableStatic: true });
+  t.after(async () => { await app.close(); db.close(); });
+  await store.importJsonl(JSON.stringify({ id: '1', title: 'Fixture', difficulty: 'Easy' }));
+  await store.updateSettings({ timezone: 'UTC' });
+  const { name, args } = practiceCard;
+  const applied = await app.inject({ method: 'POST', url: '/api/v1/chat/actions', payload: { name, args } });
+  assert.equal(applied.statusCode, 200, applied.body);
+  const { undo } = applied.json();
+  saveChatState({ current: GENERAL_THREAD, threads: { general: { ...GENERAL_THREAD, usedAt: Date.now(), entries: [
+    { id: 'q', role: 'user', state: 'done', content: 'Record an attempt' },
+    { id: 'a', role: 'assistant', state: 'done', content: 'Attempt reviewed', changes: [{ ...practiceCard, state: 'applied', undo }] },
+  ] } } });
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'openai', model: 'm' }));
+  const statuses: number[] = [];
+  mock.method(api, 'undoChatAction', async (payload: Parameters<typeof api.undoChatAction>[0]) => {
+    const result = await app.inject({ method: 'POST', url: '/api/v1/chat/actions/undo', payload });
+    statuses.push(result.statusCode);
+    if (result.statusCode === 200) throw new Error('Lost undo receipt');
+    const error = result.json();
+    throw new ApiError(result.statusCode, error.error, error.message);
+  });
+  const requests = serveChat(answer('Check Records'));
+  await openPanel();
+  const button = await screen.findByRole('button', { name: 'Undo' });
+  await act(async () => { fireEvent.click(button); });
+  await screen.findByText(/No undo receipt arrived/);
+  assert.equal(store.queryPracticeRecords().total, 0);
+  cleanup();
+  await openPanel();
+  const retry = await screen.findByRole('button', { name: 'Retry original undo' });
+  assert.ok(!screen.queryByText('Recorded'));
+  await act(async () => { fireEvent.click(retry); });
+  await waitFor(() => assert.deepEqual(statuses, [200, 409]));
+  await waitFor(() => assert.ok(!screen.queryByRole('button', { name: 'Retry original undo' })));
+  assert.ok(screen.getByText(/No undo receipt arrived/));
+  await ask('What happened?');
+  assert.match(requests[0].messages[1].content, /undo outcome is unknown/i);
+  assert.equal(store.queryPracticeRecords({ status: 'revoked' }).total, 1);
 });
 
 it('waits for the stored conversations before asking, so a question continues its history', async () => {

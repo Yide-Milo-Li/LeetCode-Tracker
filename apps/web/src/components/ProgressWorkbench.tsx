@@ -209,6 +209,8 @@ export function ProgressWorkbench({ lang }: { lang: Language }) {
               onChange={(e) => {
                 invalidate();
                 setRaw(e.target.value);
+                setCandidates([]);
+                setUnparsed([]);
               }}
               placeholder={
                 zh
@@ -258,13 +260,15 @@ export function ProgressWorkbench({ lang }: { lang: Language }) {
               disabled={busy !== null}
               onClick={() => {
                 invalidate();
-                setCandidates([
-                  { frontendId: '', lastSubmitted: '', lastResult: 'Accepted', submissions: 1 },
-                ]);
+                if (!candidates.length) {
+                  setCandidates([{ frontendId: '', lastSubmitted: '', lastResult: 'Accepted', submissions: 1 }]);
+                }
                 setStep(1);
               }}
             >
-              {zh ? '手动填写候选' : 'Enter candidates manually'}
+              {candidates.length
+                ? (zh ? '继续核对已有候选' : 'Review existing candidates')
+                : (zh ? '手动填写候选' : 'Enter candidates manually')}
             </button>
             <button
               className="btn btn-primary"

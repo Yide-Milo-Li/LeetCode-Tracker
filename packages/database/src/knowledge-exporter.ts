@@ -477,15 +477,16 @@ export function generateKnowledgeZip(
   return buildZipArchive(generateKnowledgeEntries(db, scope, lang));
 }
 
-/**
- * Build the knowledge base files (Markdown problems, README Dataview index and
- * Notion CSVs) as relative paths with contents, for a ZIP or a directory.
- */
-export function generateKnowledgeEntries(
+type KnowledgeFile = { name: string; content: string };
+
+/** Single-note downloads and vaults use the same complete timeline and review state. */
+export function generateProblemFiles(
   db: DatabaseSync,
-  scope: 'all' | 'practiced' = 'all',
-  lang: 'en' | 'zh' = 'en'
-): Array<{ name: string; content: string }> {
+  scope: 'all' | 'practiced' | { questionId: string },
+  lang: 'en' | 'zh'
+): { files: KnowledgeFile[]; practicedCount: number } {
+  const ids = typeof scope === 'object' ? [scope.questionId] : [];
+  const filter = ids.length ? 'WHERE p.question_id = ?' : scope === 'practiced' ? practicedFilter : '';
   const problems = db
     .prepare(
       `SELECT
@@ -501,10 +502,10 @@ export function generateKnowledgeEntries(
        FROM problems p
        LEFT JOIN problem_notes n ON n.question_id = p.question_id
        ${activeSnapshotJoin}
-       ${scope === 'practiced' ? practicedFilter : ''}
+       ${filter}
        ORDER BY CAST(p.frontend_question_id AS INTEGER) ASC`
     )
-    .all() as Array<{
+    .all(...ids) as Array<{
       questionId: string;
       questionFrontendId: string;
       title: string;
@@ -522,9 +523,10 @@ export function generateKnowledgeEntries(
       `SELECT pt.question_id AS qid, t.name AS tagName
        FROM problem_tags pt
        JOIN tags t ON t.slug = pt.tag_slug
+       ${ids.length ? 'WHERE pt.question_id = ?' : ''}
        ORDER BY t.name ASC`
     )
-    .all() as Array<{ qid: string; tagName: string }>;
+    .all(...ids) as Array<{ qid: string; tagName: string }>;
 
   const tagMap = new Map<string, string[]>();
   for (const tr of tagRows) {
@@ -545,9 +547,10 @@ export function generateKnowledgeEntries(
          time_precision AS timePrecision
        FROM practice_records
        WHERE status = 'active'
-       ORDER BY practiced_at DESC`
+       ${ids.length ? 'AND question_id = ?' : ''}
+       ORDER BY practiced_at DESC, created_at DESC, id DESC`
     )
-    .all() as Array<{
+    .all(...ids) as Array<{
       qid: string;
       practicedAt: string;
       completed: number;
@@ -569,7 +572,7 @@ export function generateKnowledgeEntries(
     practiceMap.set(pr.qid, arr);
   }
 
-  const entries: Array<{ name: string; content: string }> = [];
+  const files: KnowledgeFile[] = [];
 
   let practicedCount = 0;
   for (const p of problems) {
@@ -603,16 +606,25 @@ export function generateKnowledgeEntries(
     };
 
     const filename = formatProblemFilename(p.questionFrontendId, p.titleSlug);
-    entries.push({
-      name: `problems/${filename}`,
+    files.push({
+      name: filename,
       content: generateProblemMarkdown(data, lang),
     });
   }
+  return { files, practicedCount };
+}
 
-  // Add README.md
+/** Build Markdown, Dataview and Notion files for a ZIP or directory export. */
+export function generateKnowledgeEntries(
+  db: DatabaseSync,
+  scope: 'all' | 'practiced' = 'all',
+  lang: 'en' | 'zh' = 'en'
+): KnowledgeFile[] {
+  const { files, practicedCount } = generateProblemFiles(db, scope, lang);
+  const entries = files.map(file => ({ ...file, name: `problems/${file.name}` }));
   entries.push({
     name: 'README.md',
-    content: generateObsidianReadme(problems.length, practicedCount, lang),
+    content: generateObsidianReadme(files.length, practicedCount, lang),
   });
 
   // Add Notion CSVs

@@ -15,14 +15,14 @@ import type { ChatContextSummary, ChatModelSelection, ChatRequest, ChatStreamEve
 import { api } from '../api.ts';
 import { ApiError } from '../platform/index.ts';
 import type { Language } from '../i18n.ts';
-import { canReconcilePractice, isChatActionRefusal, needsReceipt, type ChatChange } from './chat-changes.ts';
+import { canReconcilePractice, isChatActionRefusal, type ChatChange } from './chat-changes.ts';
 import { requestTurns } from './chat-history.ts';
 import { HINT_COUNT } from './chat-presets.ts';
 import { getChatDataAccess, getChatWritePermission } from './chat-settings.ts';
 import { streamChat } from './chat-stream.ts';
 import {
   CHAT_SAVED_KEY, changedThreads, createChatThreadWriter, fetchChatThreads, loadChatThreads, loadCurrentThread, mergeChatThreads, pruneThreads,
-  saveCurrentThread, storedThread, type ChatState, type ChatThread, type ChatThreadRef,
+  needsWriteCheckpoint, saveCurrentThread, storedThread, type ChatState, type ChatThread, type ChatThreadChange, type ChatThreadRef,
 } from './chat-threads.ts';
 
 export interface ChatEntry {
@@ -121,7 +121,7 @@ const hasActedChanges = (entry: ChatEntry | undefined) => Boolean(entry?.changes
 /** Re-asking could repeat a write applied during this answer, including one whose receipt was lost. */
 export function canRetryChatAnswer(entry: ChatEntry | undefined): boolean {
   return !entry?.writeOutcomeUnknown && !entry?.changes?.some(change =>
-    change.automatic || change.state === 'applying' || change.state === 'unconfirmed');
+    change.automatic || change.undoOutcomeUnknown || change.state === 'undoing' || change.state === 'applying' || change.state === 'unconfirmed');
 }
 
 /**
@@ -146,6 +146,8 @@ export interface ChatThreadSummary extends ChatThreadRef {
 export interface ChatController {
   historyStatus: 'loading' | 'failed' | 'ready';
   retryHistory(): void;
+  historySaveFailed: boolean;
+  retrySavingHistory(): void;
   /** The conversation shown in the panel. */
   current: ChatThreadRef;
   entries: ChatEntry[];
@@ -224,7 +226,7 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
   /** One request per conversation at most, by conversation key. */
   const controllers = useRef(new Map<string, AbortController>());
   /** Proposals whose confirmation is in flight, so a second press cannot send a second request. */
-  const confirming = useRef(new Set<string>());
+  const confirming = useRef(new Map<string, string>());
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(new Set());
   const langRef = useRef(lang);
   langRef.current = lang;
@@ -238,6 +240,13 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
   const synced = useRef<ChatState['threads']>(state.threads);
   const writer = useRef<ReturnType<typeof createChatThreadWriter>>(null);
   writer.current ??= createChatThreadWriter();
+  const [historySaveFailed, setHistorySaveFailed] = useState(false);
+  const persist = useCallback(async (change: ChatThreadChange) => {
+    const { written, unsaved } = await writer.current!.write(change);
+    setHistorySaveFailed(unsaved);
+    return written;
+  }, []);
+  const retrySavingHistory = () => { void persist({ upsert: [], remove: [] }); };
   // Explicit recipient choices during a stream may be saved with the last durable turns.
   const historyEdits = useRef(new Set<string>());
   const { threads: savedThreads, current: savedCurrent } = state;
@@ -275,20 +284,26 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     historyEdits.current.clear();
     if (threads === base) return;
     const change = changedThreads(base, threads);
-    if (change.upsert.length || change.remove.length) void writer.current!.write(change);
+    if (change.upsert.length || change.remove.length) void persist(change);
     synced.current = threads;
-  }, [savedThreads, busyKeys, historyStatus]);
+  }, [savedThreads, busyKeys, historyStatus, persist]);
   // Conversations another tab stored appear here too, except where this tab has its own changes.
   useEffect(() => {
     let latestRead = 0;
+    const pendingKeys = () => new Set([
+      ...writer.current!.pendingKeys(), ...controllers.current.keys(), ...confirming.current.values(),
+    ]);
     const onStorage = (event: StorageEvent) => {
       if (event.key !== CHAT_SAVED_KEY || !readyRef.current) return;
       const read = ++latestRead;
       const base = synced.current;
+      // The GET may see the old row even if a local write finishes before it returns.
+      const pending = pendingKeys();
       void fetchChatThreads().then(theirs => {
         if (read !== latestRead) return;
         const mine = stateRef.current.threads;
-        const merged = mergeChatThreads(base, mine, theirs);
+        for (const key of pendingKeys()) pending.add(key);
+        const merged = mergeChatThreads(base, mine, theirs, pending);
         if (merged === mine) return;
         const adopted = [...new Set([...Object.keys(mine), ...Object.keys(merged)])].filter(key => merged[key] !== mine[key]);
         // Adopted conversations are already stored, so they are not written back.
@@ -323,6 +338,15 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     return () => clearTimeout(timer);
   }, [undoExpiresAt]);
 
+  /** Persist the identity and arguments needed to recover a write before dispatching it. */
+  const checkpoint = useCallback((thread: ChatThread): Promise<boolean> => {
+    const stored = storedThread(thread);
+    const retained = new Set(stored.entries.map(entry => entry.id));
+    if (thread.entries.some(entry => needsWriteCheckpoint(entry) && !retained.has(entry.id))) return Promise.resolve(false);
+    synced.current = { ...synced.current, [thread.key]: thread };
+    return persist({ upsert: [stored], remove: [] });
+  }, [persist]);
+
   const run = useCallback((thread: ChatThreadRef, history: ChatEntry[], recipient: ChatRecipient) => {
     const { key } = thread;
     const answerId = crypto.randomUUID();
@@ -345,7 +369,7 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     const abort = new AbortController();
     controllers.current.set(key, abort);
     const inFlight = new Set(controllers.current.keys());
-    setState(current => ({
+    const started = setState(current => ({
       ...current,
       // A question in the cleared conversation starts a fresh history.
       cleared: current.cleared?.ref.key === key ? null : current.cleared,
@@ -385,7 +409,8 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
       else if (event.type === 'action') patch(entry => ({ ...entry, changes: [...(entry.changes ?? []), { ...event.action, state: 'pending' }] }));
       else if (event.type === 'action-applied') {
         const change: ChatChange = { ...event.action, state: 'applied', automatic: true, ...(event.undo ? { undo: event.undo } : {}) };
-        settle(entry => ({ ...entry, changes: [...(entry.changes ?? []), change] }));
+        const updated = settle(entry => ({ ...entry, changes: [...(entry.changes ?? []), change] }));
+        if (updated.threads[key]) void checkpoint(updated.threads[key]);
         onDataChanged.current?.();
       } else {
         terminal = true;
@@ -408,7 +433,18 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
       ...(fullAccess ? { writePermission: 'full' } : {}),
       ...recipient,
     };
-    void streamChat(request, onEvent, abort.signal)
+    const startStream = async () => {
+      if (fullAccess && !await checkpoint(started.threads[key])) {
+        terminal = true;
+        settle(({ writeOutcomeUnknown: _unknown, ...entry }) => ({
+          ...entry, state: 'error', error: { code: 'CHAT_HISTORY_SAVE_FAILED', message: 'Could not save the question to conversation history.' },
+        }));
+        return;
+      }
+      abort.signal.throwIfAborted();
+      await streamChat(request, onEvent, abort.signal);
+    };
+    void startStream()
       .then(() => {
         // The connection closed without `done` or `error`: the answer is incomplete.
         if (!terminal && !abort.signal.aborted) fail('CHAT_INTERRUPTED', 'The answer was interrupted.');
@@ -427,7 +463,7 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
           setBusyKeys(keys => { const next = new Set(keys); next.delete(key); return next; });
         }
       });
-  }, []);
+  }, [checkpoint]);
 
   const select = useCallback((thread: ChatThreadRef) => setState(current => {
     const stored = current.threads[thread.key];
@@ -519,12 +555,8 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     }));
     const thread = session.threads[key];
     if (!thread) return false; // A deleted conversation stays in the undo window only.
-    const checkpoint = storedThread(thread);
-    synced.current = { ...synced.current, [key]: thread };
-    const retained = new Set(checkpoint.entries.map(entry => entry.id));
-    if (thread.entries.some(entry => !retained.has(entry.id) && entry.changes?.some(needsReceipt))) return false;
-    return writer.current!.write({ upsert: [checkpoint], remove: [] });
-  }, [setState]);
+    return checkpoint(thread);
+  }, [setState, checkpoint]);
   /** A proposal of the current conversation in one of `states`, with that conversation's key. */
   const findChange = useCallback((id: string, states: ReadonlyArray<ChatChange['state']>) => {
     const { current, threads } = stateRef.current;
@@ -543,7 +575,7 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     const reconciling = change.state === 'unconfirmed';
     if (reconciling && (edited || !canReconcilePractice(change))) return;
     const args = edited ?? change.args;
-    confirming.current.add(id);
+    confirming.current.set(id, key);
     try {
       // Store the frozen payload before sending. A restart can then recover the same card
       // even if the process disappears between the SQLite commit and the HTTP response.
@@ -570,20 +602,32 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
     }
   }, [findChange, patchChange]);
 
-  const undoChange = useCallback((id: string) => {
+  const undoChange = useCallback(async (id: string) => {
     const found = findChange(id, ['applied']);
     if (!found?.change.undo || confirming.current.has(id)) return;
     const { key, change } = found;
-    confirming.current.add(id);
-    patchChange(key, id, ({ error: _error, ...item }) => ({ ...item, state: 'undoing' }));
-    api.undoChatAction(change.undo!).then(() => {
-      patchChange(key, id, ({ undo: _undo, ...item }) => ({ ...item, state: 'undone' }));
+    confirming.current.set(id, key);
+    try {
+      if (!await patchChange(key, id, ({ error: _error, ...item }) => ({ ...item, state: 'undoing' }))) {
+        throw new ApiError(503, 'CHAT_HISTORY_SAVE_FAILED', 'Could not save the undo request to conversation history.');
+      }
+      const receipt = await api.undoChatAction(found.change.undo);
+      if (receipt?.ok !== true) throw new Error('Invalid undo receipt.');
+      void patchChange(key, id, ({ undo: _undo, undoOutcomeUnknown: _unknown, ...item }) => ({ ...item, state: 'undone' }));
       onDataChanged.current?.();
-    }, error => {
-      // The change stays applied. A change the data has moved past cannot be undone later either.
+    } catch (error) {
       const failure = failureOf(error);
-      patchChange(key, id, ({ undo, ...item }) => ({ ...item, state: 'applied', error: failure, ...(failure.code === 'CHAT_UNDO_STALE' ? {} : { undo }) }));
-    }).finally(() => confirming.current.delete(id));
+      const stale = error instanceof ApiError && error.status === 409 && error.code === 'CHAT_UNDO_STALE';
+      const refused = stale || failure.code === 'CHAT_HISTORY_SAVE_FAILED' ||
+        (error instanceof ApiError && error.status >= 400 && error.status < 500 && isChatActionRefusal(error.code));
+      const unknown = change.undoOutcomeUnknown || !refused;
+      void patchChange(key, id, ({ undo, ...item }) => ({
+        ...item, state: 'applied', error: failure, ...(unknown ? { undoOutcomeUnknown: true } : {}), ...(stale ? {} : { undo }),
+      }));
+      if (unknown) onDataChanged.current?.();
+    } finally {
+      confirming.current.delete(id);
+    }
   }, [findChange, patchChange]);
 
   const dismissChange = useCallback((id: string) => {
@@ -638,7 +682,7 @@ export function useChat(lang: Language, options: ChatOptions = {}): ChatControll
   [state.threads, busyKeys]);
 
   return {
-    historyStatus, retryHistory,
+    historyStatus, retryHistory, historySaveFailed, retrySavingHistory,
     current: state.current,
     entries: state.threads[state.current.key]?.entries ?? NO_ENTRIES,
     busy: busyKeys.has(state.current.key),

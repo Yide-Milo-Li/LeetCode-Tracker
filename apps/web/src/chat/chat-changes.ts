@@ -17,6 +17,8 @@ export interface ChatChange extends ChatActionProposal {
   state: 'pending' | 'applying' | 'unconfirmed' | 'applied' | 'undoing' | 'undone' | 'dismissed' | 'failed';
   /** Why the confirmation, or the undo of an applied change, was refused. */
   error?: { code: string; message: string };
+  /** The original write succeeded, but the undo request has no definitive receipt. */
+  undoOutcomeUnknown?: boolean;
   /** The user changed the proposed values before confirming. */
   edited?: boolean;
   /** The server applied this change under full access. */
@@ -33,7 +35,7 @@ export const isDecided = (change: ChatChange) => change.state === 'applied' || c
 
 /** These operations must retain their original card and arguments across a restart. */
 export const needsReceipt = (change: ChatChange) =>
-  change.state === 'applying' || change.state === 'unconfirmed' || change.state === 'undoing';
+  change.state === 'applying' || change.state === 'unconfirmed' || change.state === 'undoing' || change.undoOutcomeUnknown === true;
 
 // Validation, optimistic concurrency and preflight failures from the four chat write tools.
 // Storage, IPC, network and unrecognized failures can occur after a write.
@@ -206,6 +208,7 @@ export function changeStatusNote(change: ChatChange): string {
   if (change.state === 'applying') return `[Proposed change ${change.name}: confirmed, application in progress]`;
   if (change.state === 'unconfirmed') return `[Proposed change ${change.name}: the user confirmed it, but the outcome is unknown. Check the tracker before repeating it.]`;
   if (change.state === 'undoing') return `[Change ${change.name}: applied, undo in progress]`;
+  if (change.undoOutcomeUnknown) return `[Change ${change.name}: applied, then the user requested undo. The undo outcome is unknown. Check the tracker before repeating a change.]`;
   if (change.automatic) {
     const outcome = change.state === 'undone' ? 'applied automatically, then undone by the user' : 'applied automatically';
     return `[Change ${change.name}: ${outcome}]`;

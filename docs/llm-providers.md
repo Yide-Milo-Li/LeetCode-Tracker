@@ -49,7 +49,11 @@ Preset identifiers are conveniences, not proof that an account has access to eve
 
 Each conversation saves its completed turns while other conversations can still be streaming. If history fails to load, **Retry loading history** reads it again and keeps the typed draft for an explicit send. Closing the panel during a question edit cancels the edit and restores the preceding draft.
 
+If saving a conversation fails, choose **Retry saving history** before closing the app. It retries the pending local save without asking the model again. In automatic write mode, chat stores the question before starting its request and saves each write receipt as it arrives. Reopening an interrupted answer shows any stored receipts and flags the unfinished request for inspection.
+
 Confirming a change first saves the proposal and its submitted arguments in the conversation. If the receipt is lost, the original card stays with the question, including after a restart. **Retry original record** resubmits a practice batch with the same operation ID. For other changes, inspect the corresponding note, favorites or goal list. Chat keeps the unknown outcome in follow-up context. A specific refusal such as a deleted list appears on the card with its reason.
+
+An interrupted undo also keeps its outcome marked as unknown. Check the affected record, note or list. Where **Retry original undo** is available, it uses the original undo details and checks that the data still matches. A refusal on retry leaves the first request's outcome unknown.
 
 Open **Ask AI** from the sidebar, the floating button, or the keyboard shortcut (`Ctrl+J`, `⌘J` on macOS). A new conversation starts with the provider, model and reasoning effort from Settings. Beside the write permission, open the model picker to choose OpenAI (Codex icon), DeepSeek or Gemini. Select a model and reasoning effort, then choose **Apply to this chat**. The conversation keeps this choice on the device. Other chats and the provider used for planning keep their own settings.
 

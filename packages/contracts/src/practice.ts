@@ -139,6 +139,7 @@ export type ProgressSnapshot = z.infer<typeof progressSnapshotSchema>;
 
 /** Input payload for correcting or overriding a progress snapshot. */
 export const updateProgressSnapshotSchema = z.object({
+  expectedVersion: z.number().int().positive().optional(),
   lastSubmittedAt: nonBlank(50).optional(),
   timePrecision: timePrecisionSchema.optional(),
   lastResult: nonBlank(100).optional(),
@@ -151,6 +152,11 @@ export const updateProgressSnapshotSchema = z.object({
 );
 
 export type UpdateProgressSnapshotInput = z.infer<typeof updateProgressSnapshotSchema>;
+
+export const revokeProgressSnapshotSchema = z.object({
+  reason: z.string().optional(),
+  expectedVersion: z.number().int().positive().optional(),
+});
 
 /** Historical version of a progress snapshot retained for audit. */
 export const progressSnapshotHistorySchema = z.object({
@@ -174,11 +180,14 @@ export type ProgressSnapshotHistory = z.infer<typeof progressSnapshotHistorySche
 export const progressCandidateInputSchema = z.object({
   frontendId: z.union([z.string(), z.number()]).transform(v => String(v).trim()),
   title: z.string().max(500).optional(),
-  lastSubmitted: z.string().min(1).max(100),
-  lastResult: z.string().min(1).max(100),
+  lastSubmitted: z.string().max(100),
+  lastResult: z.string().max(100),
   submissions: z.union([z.string(), z.number()]).transform(v => {
-    const num = typeof v === 'number' ? v : parseInt(String(v).replace(/[^0-9]/g, ''), 10);
-    return Number.isNaN(num) ? -1 : num;
+    if (typeof v === 'number') return v;
+    // A pasted count can include grouping and a label. Keep invalid input as a
+    // rejected candidate so the user can still import the valid rows of a batch.
+    const match = /^(\d+|\d{1,3}(?:,\d{3})+)(?:\s*(?:submissions?|次(?:提交)?))?$/i.exec(v.trim());
+    return match ? Number(match[1].replaceAll(',', '')) : -1;
   }),
   rawSnippet: z.string().max(500).optional(),
 });
@@ -200,6 +209,8 @@ export type ProgressConflictType = z.infer<typeof progressConflictTypeSchema>;
 /** Preview item illustrating preflight evaluation of an incoming progress candidate. */
 export const progressPreviewItemSchema = z.object({
   frontendId: nonBlank(100),
+  /** Original candidate position for an unmatched row reported in the import history. */
+  sourceIndex: z.number().int().nonnegative().optional(),
   questionId: z.string().optional(),
   problemTitle: z.string().optional(),
   difficulty: z.enum(['Easy', 'Medium', 'Hard']).optional(),

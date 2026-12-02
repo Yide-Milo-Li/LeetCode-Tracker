@@ -201,7 +201,7 @@ function ChangeCard({ change, lang, onConfirm, onDismiss, onUndo }: {
           )}
         </>
       )}
-      {change.error && (change.state === 'failed' || change.state === 'applied') && (
+      {change.error && !change.undoOutcomeUnknown && (change.state === 'failed' || change.state === 'applied') && (
         <p className="chat-change-error" role="alert">{changeError(change.error, lang, change.state === 'applied')}</p>
       )}
       {change.state === 'unconfirmed' ? (
@@ -216,14 +216,18 @@ function ChangeCard({ change, lang, onConfirm, onDismiss, onUndo }: {
       ) : decided ? (
         <div className="chat-change-status">
           <p role="status">
-            {change.state === 'applied' && <Check size={14} aria-hidden="true" />}
-            {change.state === 'applied' ? view.done
+            {change.state === 'applied' && !change.undoOutcomeUnknown && <Check size={14} aria-hidden="true" />}
+            {change.state === 'applied' ? (change.undoOutcomeUnknown
+              ? (zh ? '未收到撤销回执。请在对应页面核对当前数据。' : 'No undo receipt arrived. Check the current data in the tracker.')
+              : view.done)
               : change.state === 'undoing' ? (zh ? '正在撤销…' : 'Undoing…')
               : change.state === 'undone' ? (zh ? '已撤销，数据恢复到了改动之前' : 'Undone. The data is as it was before.')
               : (zh ? '已取消，没有改动' : 'Dismissed, nothing changed')}
           </p>
           {change.state === 'applied' && change.undo && (
-            <button type="button" className="text-link" onClick={onUndo}>{zh ? '撤销' : 'Undo'}</button>
+            <button type="button" className="text-link" onClick={onUndo}>
+              {change.undoOutcomeUnknown ? (zh ? '重试原撤销操作' : 'Retry original undo') : (zh ? '撤销' : 'Undo')}
+            </button>
           )}
         </div>
       ) : editing ? (
@@ -930,6 +934,11 @@ export function ChatPanel({
               : (zh ? '连接一个 AI 服务后，就可以在这里提问。' : 'Connect an AI provider to ask questions here.')}</p>
             <button type="button" className="btn btn-secondary" onClick={onOpenAiSettings}>{zh ? '打开 AI 设置' : 'Open AI settings'}</button>
           </div>
+        )}
+        {chat.historySaveFailed && (
+          <Feedback retry={{ label: zh ? '重试保存对话' : 'Retry saving history', run: chat.retrySavingHistory }}>
+            {zh ? '部分对话改动尚未保存。请在关闭应用前重试。' : 'Some conversation changes could not be saved. Retry before closing the app.'}
+          </Feedback>
         )}
         {chat.historyStatus === 'failed' && (
           <Feedback retry={{ label: zh ? '重新读取对话' : 'Retry loading history', run: chat.retryHistory }}>

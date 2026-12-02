@@ -45,6 +45,7 @@ import { DRIVE_BUDGET_MS, DriveRequests, type DriveConnection } from './drive-re
 import { sha256 } from './drive-history-index.ts';
 import { describeSnapshotDelta, reconstructSnapshot } from './drive-snapshot-delta.ts';
 import { validateMigrationBundle } from '../../../../packages/database/src/migration-bundle.ts';
+import { isDeviceLocalSetting } from '../../../../packages/database/src/secrets.ts';
 import type { CatalogStore } from '../../../../packages/database/src/store.ts';
 import { classifySyncState, findHeads } from '../../../../packages/domain/src/device-sync.ts';
 import { AsyncLock } from '../async-lock.ts';
@@ -1069,7 +1070,12 @@ export class DeviceSyncService {
           OR EXISTS (SELECT 1 FROM weekday_assignments) OR EXISTS (SELECT 1 FROM daily_plans)
           OR EXISTS (SELECT 1 FROM catalog_meta WHERE key GLOB 'goal-list:v1:*' OR key GLOB 'favorite:v1:*') AS n`
       ).get() as { n: number };
-      return { baseId: null, dirty: row.n > 0 };
+      if (row.n > 0) return { baseId: null, dirty: true };
+      // Fresh profiles already have these two defaults. Only portable settings
+      // authored beyond them can be displaced by receiving the first snapshot.
+      const preferences = db.prepare(`SELECT key FROM settings
+        WHERE NOT ((key = 'language' AND value = 'en') OR (key = 'theme' AND value = 'system'))`).all();
+      return { baseId: null, dirty: preferences.some(setting => !isDeviceLocalSetting(String(setting.key))) };
     }
     const hash = contentHash ?? this.currentContentHash();
     return { baseId, dirty: hash !== baseHash };

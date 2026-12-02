@@ -63,6 +63,7 @@ import {
 import {
   generateKnowledgeZip,
   generateKnowledgeEntries,
+  generateProblemFiles,
   generateNotionCsvs,
 } from './knowledge-exporter.ts';
 
@@ -107,9 +108,10 @@ import {
 } from './practice-store.ts';
 
 // Progress snapshot exports
-export { ProgressImportError } from './progress-store.ts';
+export { ProgressImportError, SnapshotWriteError } from './progress-store.ts';
 import {
   ProgressImportError,
+  SnapshotWriteError,
   selectProgressItems,
   getProgressSnapshot,
   queryProgressSnapshots,
@@ -592,10 +594,7 @@ export class CatalogStore {
     by?: 'id' | 'frontendId'
   ): Promise<ProgressSnapshot> {
     return this.protectedTransaction(() => {
-      const existing = this.getProgressSnapshot(questionIdOrFrontendId, by);
-      if (!existing || existing.status === 'revoked') {
-        throw new Error(`Progress snapshot for problem '${questionIdOrFrontendId}' not found.`);
-      }
+      const existing = this.snapshotForWrite(questionIdOrFrontendId, by, input.expectedVersion);
 
       updateProgressSnapshotTransaction(
         this.db,
@@ -603,8 +602,7 @@ export class CatalogStore {
         input,
         (qId, ver, at, prec, res, zone, corr, n) =>
           this.recordSnapshotSuccess(qId, ver, at, prec, res, zone, corr, n),
-        () => (this.db.prepare("UPDATE catalog_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'practice_revision'").run(), this.getPracticeRevision()),
-        this.getSettings().timezone
+        () => (this.db.prepare("UPDATE catalog_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'practice_revision'").run(), this.getPracticeRevision())
       );
 
       return getProgressSnapshot(this.db, existing.questionId)!;
@@ -615,13 +613,11 @@ export class CatalogStore {
   public async revokeProgressSnapshot(
     questionIdOrFrontendId: string,
     reason = 'manual_revocation',
-    by?: 'id' | 'frontendId'
+    by?: 'id' | 'frontendId',
+    expectedVersion?: number
   ): Promise<ProgressSnapshot> {
     return this.protectedTransaction(() => {
-      const existing = this.getProgressSnapshot(questionIdOrFrontendId, by);
-      if (!existing || existing.status === 'revoked') {
-        throw new Error(`Progress snapshot for problem '${questionIdOrFrontendId}' not found or already revoked.`);
-      }
+      const existing = this.snapshotForWrite(questionIdOrFrontendId, by, expectedVersion);
 
       revokeProgressSnapshotTransaction(
         this.db,
@@ -632,6 +628,18 @@ export class CatalogStore {
 
       return getProgressSnapshot(this.db, existing.questionId)!;
     });
+  }
+
+  /** Called inside the write transaction so consent applies to the version the editor showed. */
+  private snapshotForWrite(id: string, by?: 'id' | 'frontendId', expectedVersion?: number): ProgressSnapshot {
+    const snapshot = this.getProgressSnapshot(id, by);
+    if (snapshot && expectedVersion !== undefined && snapshot.version !== expectedVersion) {
+      throw new SnapshotWriteError('SNAPSHOT_VERSION_MISMATCH', 'The snapshot changed. Reload it before saving or revoking it.');
+    }
+    if (!snapshot || snapshot.status === 'revoked') {
+      throw new SnapshotWriteError('SNAPSHOT_NOT_FOUND', `Progress snapshot for problem '${id}' not found or already revoked.`);
+    }
+    return snapshot;
   }
 
   /** Retrieve audit history of past versions for a progress snapshot. */
@@ -887,6 +895,12 @@ export class CatalogStore {
   /** The same knowledge base files as the ZIP, for writing into a directory. */
   public generateKnowledgeFiles(scope: 'all' | 'practiced' = 'all', lang: 'en' | 'zh' = 'en'): Array<{ name: string; content: string }> {
     return generateKnowledgeEntries(this.db, scope, lang);
+  }
+
+  /** Export the complete note for one displayed problem number. */
+  public generateProblemFile(frontendId: string, lang: 'en' | 'zh') {
+    const row = this.db.prepare('SELECT question_id FROM problems WHERE frontend_question_id=?').get(frontendId);
+    return row ? generateProblemFiles(this.db, { questionId: String(row.question_id) }, lang).files[0] : undefined;
   }
 
   /** Generate Notion database CSV tables (problems summary and practice history). */

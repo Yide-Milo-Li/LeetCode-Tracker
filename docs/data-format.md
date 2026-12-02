@@ -133,8 +133,12 @@ Today's immediate completion saves the actual timestamp first; the optional meta
 - A commit can send `confirmedItemIndexes`, the zero-based positions in the original preview's `items` array. Choose at most one conflicting observation per problem. Older clients can still use `confirmedFrontendIds` for a single unambiguous conflict. An ambiguous or empty selection returns HTTP 400 with `INVALID_SELECTION` and leaves the preview available for correction. Unselected conflicts are skipped when other rows are eligible.
 - Snapshot detail, correction, revocation and history accept `?by=id` for the internal catalog key or `?by=frontendId` for the displayed number. The snapshot list supplies the internal key. When a client omits `by`, an existing internal catalog key takes precedence, even if that problem has no snapshot.
 - Reimporting a revoked observation updates the original snapshot, starts a new active version and records the import ID in its history. Prior audit rows remain available. Repeating a completed batch with its preview ID returns the saved counts.
+- A submission count must be a nonnegative safe integer. Preview accepts pasted counts such as `1,234 submissions`. Errors refer to zero-based positions in the input candidates. When both submission times include an offset, preview compares their instants to detect an older observation on the same day.
+- Snapshot PATCH and DELETE accept an optional integer `expectedVersion` in the JSON body. The details drawer sends the version the user reviewed. A stale version returns HTTP 409 with `SNAPSHOT_VERSION_MISMATCH`. A count correction preserves the event time, source timezone and earlier success evidence. Correcting the latest result or time updates the evidence for that observation.
 
 Markdown and Notion summaries include active snapshot success evidence when determining the solved status. Manual practice counts and timelines continue to count manual records. The practiced-only export includes problems with an active practice record or snapshot in both Markdown and the bundled CSVs. The standalone Notion CSV endpoint accepts the same `scope=practiced` query and defaults to `all`.
+
+A single Markdown download includes the same active practice timeline and stored review stage as the problem's Markdown file in the ZIP, including histories longer than one API page.
 
 ---
 

@@ -672,6 +672,25 @@ it('rejects oversized files > 10 MiB before reading and shows alert', async () =
   assert.match(screen.getByRole('alert').textContent!, /exceeds maximum allowed size of 10 MiB/);
 });
 
+it('shows the frozen outcome of an unconfirmed manual practice after reopening', async t => {
+  const { PracticeEditor } = await import('../apps/web/src/components/PracticeEditor.tsx');
+  const { clearPracticeIntents, createPractice } = await import('../apps/web/src/practice-service.ts');
+  clearPracticeIntents();
+  t.after(clearPracticeIntents);
+  const create = mock.method(api, 'createPracticeRecord', async () => { throw new Error('Lost response'); });
+  const problem = results('47').items[0];
+  await assert.rejects(createPractice('manual', {
+    questionFrontendId: '47', practicedAt: '2026-04-11', timePrecision: 'date', sourceTimezone: 'Asia/Tokyo',
+    completed: true, outcome: 'assisted', durationMinutes: 15,
+  }));
+  await act(async () => { render(<PracticeEditor lang="en" problem={problem} onCancel={() => {}} onSaved={() => {}} />); });
+  const outcome = screen.getByRole('combobox', { name: 'Practice feedback' }) as HTMLSelectElement;
+  assert.equal(outcome.value, 'assisted');
+  assert.equal((screen.getByLabelText('Practiced at') as HTMLInputElement).value, '2026-04-11');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save record' })); });
+  assert.deepEqual(create.mock.calls[1].arguments, create.mock.calls[0].arguments);
+});
+
 it('logs practice sessions and revokes past practice records in PracticeLogModal', async () => {
   const problem: CatalogProblem = {
     questionId: 'q1',
@@ -908,6 +927,52 @@ it('switches between contradictory observations and commits only the chosen row'
   }
   assert.equal(store.getProgressSnapshot('8')?.totalSubmissions, 2);
   assert.equal(store.getProgressImportResult(preview.previewId)?.insertedCount, 1);
+});
+
+it('retains reviewed candidates when returning to correct the source timezone', async () => {
+  mock.method(api, 'getProgressImportHistory', async () => ({ total: 0, items: [] }));
+  mock.method(api, 'getProgressSnapshots', async () => ({ total: 0, items: [] }));
+  mock.method(api, 'getProgressImportStatus', async () => ({ configured: false, model: 'fixture' }));
+  await act(async () => { render(<ProgressWorkbench lang="en" />); });
+  const click = async (name: string) => { await act(async () => { fireEvent.click(screen.getByRole('button', { name })); }); };
+  await click('Enter candidates manually');
+  fireEvent.change(screen.getByLabelText('frontendId 1'), { target: { value: '47' } });
+  fireEvent.change(screen.getByLabelText('lastSubmitted 1'), { target: { value: '2026-04-11' } });
+  await click('Back to content');
+  fireEvent.change(screen.getByLabelText('Source timezone (IANA)'), { target: { value: 'Asia/Tokyo' } });
+  await click('Review existing candidates');
+  assert.equal((screen.getByLabelText('frontendId 1') as HTMLInputElement).value, '47');
+  assert.equal((screen.getByLabelText('lastSubmitted 1') as HTMLInputElement).value, '2026-04-11');
+  await click('Back to content');
+  fireEvent.change(screen.getByLabelText('Progress content'), { target: { value: 'Different input' } });
+  await click('Enter candidates manually');
+  assert.equal((screen.getByLabelText('frontendId 1') as HTMLInputElement).value, '');
+});
+
+it('ties snapshot correction and revoke to the version reviewed in the drawer', async () => {
+  const { SnapshotDetails } = await import('../apps/web/src/components/SnapshotBrowser.tsx');
+  let version = 1;
+  const row = { questionId: 'q1', questionFrontendId: '1', problemTitle: 'Fixture', difficulty: 'Easy',
+    lastSubmittedAt: '2026-04-11', timePrecision: 'date', lastResult: 'Accepted', totalSubmissions: 2,
+    hasAccepted: true, source: 'leetcode_progress', status: 'active', updatedAt: 1 } as const;
+  mock.method(api, 'getProgressSnapshot', async () => ({ ...row, version }));
+  mock.method(api, 'getProgressSnapshotHistory', async () => ({ items: [] }));
+  const update = mock.method(api, 'updateProgressSnapshot', async (..._args: Parameters<typeof api.updateProgressSnapshot>) => {
+    throw new ApiError(409, 'SNAPSHOT_VERSION_MISMATCH', 'Stale version');
+  });
+  const revoke = mock.method(api, 'revokeProgressSnapshot', async () => ({ ...row, version: 3, status: 'revoked' }));
+  await act(async () => { render(<SnapshotDetails lang="en" questionId="q1" onClose={() => {}} />); });
+  const click = async (name: string) => { await act(async () => { fireEvent.click(screen.getByRole('button', { name })); }); };
+  await click('Correct snapshot');
+  version = 2;
+  await click('Save correction');
+  assert.equal(update.mock.calls[0].arguments[1].expectedVersion, 1);
+  assert.match(screen.getByRole('alert').textContent!, /snapshot changed/i);
+  await click('Reload');
+  assert.equal(screen.queryByRole('button', { name: 'Save correction' }), null);
+  await click('Revoke snapshot');
+  await click('Confirm revoke');
+  assert.deepEqual(revoke.mock.calls[0].arguments, ['q1', undefined, 'id', 2]);
 });
 
 it('retains pasted text and ignores stale provider status after returning from Settings', async () => {

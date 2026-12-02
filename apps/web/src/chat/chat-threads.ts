@@ -105,7 +105,9 @@ function readChanges(value: unknown[]): ChatChange[] {
     if (change.state === 'applying' || (change.state === 'failed' && !isChatActionRefusal(change.error?.code))) {
       return { ...change, state: 'unconfirmed' as const };
     }
-    return { ...change, ...(change.state === 'undoing' ? { state: 'applied' as const } : {}), ...(undo ? { undo } : {}) };
+    const lostUndo = change.state === 'undoing' || (change.state === 'applied' && change.error &&
+      change.error.code !== 'CHAT_UNDO_STALE' && !isChatActionRefusal(change.error.code));
+    return { ...change, ...(lostUndo ? { state: 'applied' as const, undoOutcomeUnknown: true } : {}), ...(undo ? { undo } : {}) };
   });
 }
 
@@ -227,6 +229,8 @@ function storedEntry({ reading: _reading, ...entry }: ChatEntry): ChatEntry {
   };
 }
 
+export const needsWriteCheckpoint = (entry: ChatEntry) => entry.writeOutcomeUnknown || entry.changes?.some(needsReceipt);
+
 /**
  * An unresolved confirmation must survive a restart with its original arguments, including
  * when the card was confirmed after scrolling far back. Reserve those answers and their
@@ -234,7 +238,7 @@ function storedEntry({ reading: _reading, ...entry }: ChatEntry): ChatEntry {
  */
 export function storedThread(thread: ChatThread): ChatThread {
   const entries = thread.entries;
-  const protectedIndexes = entries.flatMap((entry, index) => entry.changes?.some(needsReceipt) ? [index] : []);
+  const protectedIndexes = entries.flatMap((entry, index) => needsWriteCheckpoint(entry) ? [index] : []);
   if (!protectedIndexes.length) {
     // Ordinary conversations keep the existing window, including the most recent exchange.
     let recent = entries.slice(-CHAT_STORED_ENTRIES).map(storedEntry);
@@ -287,13 +291,14 @@ function storedForm(thread: ChatThread): string {
  */
 export function mergeChatThreads(
   base: Record<string, ChatThread>, mine: Record<string, ChatThread>, theirs: Record<string, ChatThread>,
+  pending: ReadonlySet<string> = new Set(),
 ): Record<string, ChatThread> {
   const merged: Record<string, ChatThread> = {};
   let adopted = false;
   for (const key of new Set([...Object.keys(mine), ...Object.keys(theirs), ...Object.keys(base)])) {
     const local = mine[key];
     let next = local;
-    if (local === base[key]) {
+    if (!pending.has(key) && local === base[key]) {
       const stored = theirs[key];
       next = stored && local && storedForm(local) === storedForm(stored) ? local : stored;
     }
@@ -343,43 +348,59 @@ function* saveBatches(upsert: ChatThread[], remove: string[]): Generator<ChatThr
 /**
  * Writes conversation changes to the database, one request after another in the order given.
  *
- * A change the service could not take is kept and sent with the next one, unless a later change
- * to the same conversation replaced it. A change the service refuses as invalid is given up: the
- * same data would be refused again.
+ * A failed write stays available for retry. New changes supersede pending copies of the same
+ * conversations and travel separately from older failures, so one refused row cannot block a
+ * confirmation in another conversation.
  */
-export function createChatThreadWriter(): { write(change: ChatThreadChange): Promise<boolean> } {
+export function createChatThreadWriter() {
   const upserts = new Map<string, ChatThread>();
   const removes = new Set<string>();
+  const queued = new Set<ChatThreadChange>();
   let queue: Promise<void> = Promise.resolve();
 
-  async function flush(change: ChatThreadChange): Promise<boolean> {
+  async function flush(change: ChatThreadChange) {
+    const changed = new Set([...change.upsert.map(thread => thread.key), ...change.remove]);
+    const retries = saveBatches([...upserts.values()].filter(thread => !changed.has(thread.key)),
+      [...removes].filter(key => !changed.has(key)));
     for (const thread of change.upsert) { upserts.set(thread.key, thread); removes.delete(thread.key); }
     for (const key of change.remove) { removes.add(key); upserts.delete(key); }
-    if (!upserts.size && !removes.size) return true;
-    let complete = true;
     let saved = false;
-    for (const batch of saveBatches([...upserts.values()], [...removes])) {
+    for (const batch of [...saveBatches(change.upsert, change.remove), ...retries]) {
       try {
         await api.saveChatThreads(batch);
         saved = true;
       } catch (error) {
-        complete = false;
         if (!(error instanceof ApiError && error.status === 400)) break;
+        continue;
       }
-      // Drop acknowledged or invalid batches. Only unsaved retryable rows travel with the next write.
       for (const thread of batch.upsert) upserts.delete(thread.key);
       for (const key of batch.remove) removes.delete(key);
     }
     if (saved) {
       // Other tabs learn that the stored conversations changed.
-      try { localStorage.setItem(CHAT_SAVED_KEY, String(Date.now())); } catch { /* They catch up on their next start. */ }
+      try { localStorage.setItem(CHAT_SAVED_KEY, crypto.randomUUID()); } catch { /* They catch up on their next start. */ }
     }
-    return complete;
+    return {
+      written: [...changed].every(key => !upserts.has(key) && !removes.has(key)),
+      unsaved: upserts.size > 0 || removes.size > 0,
+    };
   }
 
   return {
-    write(change) {
-      const attempt = queue.then(() => flush(change));
+    pendingKeys(): Set<string> {
+      const keys = new Set([...upserts.keys(), ...removes]);
+      for (const change of queued) {
+        for (const thread of change.upsert) keys.add(thread.key);
+        for (const key of change.remove) keys.add(key);
+      }
+      return keys;
+    },
+    write(change: ChatThreadChange) {
+      queued.add(change);
+      const attempt = queue.then(() => {
+        queued.delete(change);
+        return flush(change);
+      });
       queue = attempt.then(() => {});
       return attempt;
     },
