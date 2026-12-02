@@ -3,6 +3,7 @@
  */
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Square } from 'lucide-react';
+import { isTimeZone } from '../../../../packages/contracts/src/time-utils.ts';
 import {
   api,
   type CatalogProblem,
@@ -144,10 +145,15 @@ export function PracticeEditor({
   const [precision, setPrecision] = useState<TimePrecision>(
     draft?.precision ?? record?.timePrecision ?? recovered?.timePrecision ?? 'datetime',
   );
-  const initialTime = record?.practicedAt ?? recovered?.practicedAt ?? new Date().toISOString();
-  const [time, setTime] = useState(
-    draft?.time ?? (initialTime.includes('T') ? zonedInput(initialTime, zone) : initialTime),
-  );
+  const [time, setTime] = useState(() => {
+    if (draft) return draft.time;
+    const initialTime = record?.practicedAt ?? recovered?.practicedAt ?? new Date().toISOString();
+    if (!initialTime.includes('T')) return initialTime;
+    return isTimeZone(zone) ? zonedInput(initialTime, zone) : '';
+  });
+  const [zoneRejected, setZoneRejected] = useState(false);
+  const zoneErrorId = React.useId();
+  const zoneField = useRef<HTMLInputElement>(null);
   const [timeEdited, setTimeEdited] = useState(draft?.timeEdited ?? false);
   const [correctionOpen, setCorrectionOpen] = useState(draft?.correctionOpen ?? Boolean(draft?.timeEdited));
   const correctionId = React.useId();
@@ -155,7 +161,7 @@ export function PracticeEditor({
     draft?.completed ?? record?.completed ?? recovered?.completed ?? true,
   );
   const [outcome, setOutcome] = useState<'independent' | 'assisted' | 'unsolved' | null>(
-    draft?.outcome ?? record?.outcome ?? null,
+    draft?.outcome !== undefined ? draft.outcome : record?.outcome ?? recovered?.outcome ?? null,
   );
 
   function handleCompletedChange(nextCompleted: boolean) {
@@ -262,6 +268,12 @@ export function PracticeEditor({
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (lock.current || (!record && !selected)) return;
+    if (!detailsOnly && (!record || timeEdited) && !isTimeZone(zone)) {
+      setZoneRejected(true);
+      setCorrectionOpen(true);
+      zoneField.current?.focus();
+      return;
+    }
     lock.current = true;
     setSaving(true);
     setError('');
@@ -490,13 +502,20 @@ export function PracticeEditor({
                   >
                     <input
                       required
+                      ref={zoneField}
+                      aria-invalid={zoneRejected || undefined}
+                      aria-describedby={zoneRejected ? zoneErrorId : undefined}
                       value={zone}
                       onChange={(e) => {
                         setZone(e.target.value);
+                        setZoneRejected(false);
                         setTimeEdited(true);
                       }}
                     />
                   </Field>
+                  {zoneRejected && <p id={zoneErrorId} role="alert">
+                    {zh ? '请输入有效的 IANA 时区，例如 Asia/Shanghai。' : 'Enter a valid IANA time zone, such as America/New_York.'}
+                  </p>}
                 </>
               )}
             </div>

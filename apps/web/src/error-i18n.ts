@@ -115,6 +115,10 @@ const API_ERROR_MESSAGES: Record<string, BilingualMessage> = {
     en: 'The database changed after preview. Regenerate the preview and try again.',
     zh: '数据库在预览后发生了变化，请重新生成预览后再试。',
   },
+  SNAPSHOT_VERSION_MISMATCH: {
+    en: 'This snapshot changed. Reload to review the current version before correcting or revoking it.',
+    zh: '快照已有更新。请重新读取并核对当前版本后，再更正或撤销。',
+  },
   NO_VALID_RECORDS: {
     en: 'No valid records were found to import.',
     zh: '没有可导入的有效记录。',

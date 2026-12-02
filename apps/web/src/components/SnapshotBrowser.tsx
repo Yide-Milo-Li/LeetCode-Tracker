@@ -25,8 +25,9 @@ export function SnapshotDetails({
   const [history, setHistory] = useState<ProgressSnapshotHistory[]>([]);
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
-  const [editing, setEditing] = useState(false);
-  const [confirming, setConfirming] = useState(false);
+  const [decision, setDecision] = useState<{ kind: 'correct' | 'revoke'; snapshot: ProgressSnapshot } | null>(null);
+  const editing = decision?.kind === 'correct' && decision.snapshot.questionId === questionId;
+  const confirming = decision?.kind === 'revoke' && decision.snapshot.questionId === questionId;
   const [saving, setSaving] = useState(false);
   const [time, setTime] = useState('');
   const [result, setResult] = useState('');
@@ -34,7 +35,7 @@ export function SnapshotDetails({
   const [reason, setReason] = useState('');
   useEffect(() => {
     let active = true;
-    Promise.all([api.getProgressSnapshot(questionId), api.getProgressSnapshotHistory(questionId)])
+    Promise.all([api.getProgressSnapshot(questionId, 'id'), api.getProgressSnapshotHistory(questionId, 'id')])
       .then(([current, audit]) => {
         if (active) {
           setSnapshot(current);
@@ -56,26 +57,26 @@ export function SnapshotDetails({
     setResult(snapshot.lastResult);
     setCount(snapshot.totalSubmissions);
     setReason('');
-    setEditing(true);
+    setDecision({ kind: 'correct', snapshot });
   }
   /** Existing snapshot validation and audit operations stay on the local server. */
-  async function save(revoke = false) {
-    if (saving) return;
+  async function save() {
+    if (saving || !decision || decision.snapshot.questionId !== questionId) return;
     setSaving(true);
     setError('');
     try {
-      const saved = revoke
-        ? await api.revokeProgressSnapshot(questionId, reason || undefined)
+      const saved = decision.kind === 'revoke'
+        ? await api.revokeProgressSnapshot(questionId, reason || undefined, 'id', decision.snapshot.version)
         : await api.updateProgressSnapshot(questionId, {
+            expectedVersion: decision.snapshot.version,
             lastSubmittedAt: time,
             timePrecision: time.includes('T') ? 'datetime' : 'date',
             lastResult: result,
             totalSubmissions: count,
             reason: reason || undefined,
-          });
+          }, 'id');
       setSnapshot(saved);
-      setEditing(false);
-      setConfirming(false);
+      setDecision(null);
       workspace.notifyMutation();
       setRetry((n) => n + 1);
     } catch (err) {
@@ -87,7 +88,11 @@ export function SnapshotDetails({
   return (
     <Dialog title={zh ? '导入快照详情' : 'Imported snapshot details'} lang={lang} onClose={onClose} drawer>
       {error && (
-        <Feedback retry={{ label: zh ? '重试读取' : 'Reload', run: () => setRetry((n) => n + 1) }}>
+        <Feedback retry={{ label: zh ? '重试读取' : 'Reload', run: () => {
+          setDecision(null);
+          setSnapshot(null);
+          setRetry(n => n + 1);
+        } }}>
           {error}
         </Feedback>
       )}
@@ -97,7 +102,7 @@ export function SnapshotDetails({
           {event.timestamp} · {event.status === 'accepted' ? formatActivityAction('Accepted', lang) : formatActivityAction(event.action, lang)}
         </Feedback>
       )}
-      {!snapshot ? (
+      {!snapshot || snapshot.questionId !== questionId ? (
         <p role="status">…</p>
       ) : (
         <>
@@ -121,7 +126,7 @@ export function SnapshotDetails({
               {formatSnapshotStatus(snapshot.status, lang)} · v{snapshot.version}
             </dd>
           </dl>
-          {snapshot.status === 'active' && !editing && (
+          {snapshot.status === 'active' && !editing && !confirming && (
             <div className="action-row">
               <button className="btn btn-secondary" onClick={edit}>
                 {zh ? '更正快照' : 'Correct snapshot'}
@@ -130,7 +135,7 @@ export function SnapshotDetails({
                 className="btn btn-danger"
                 onClick={() => {
                   setReason('');
-                  setConfirming(true);
+                  setDecision({ kind: 'revoke', snapshot });
                 }}
               >
                 {zh ? '撤销此快照' : 'Revoke snapshot'}
@@ -171,7 +176,7 @@ export function SnapshotDetails({
                   type="button"
                   className="btn btn-secondary"
                   disabled={saving}
-                  onClick={() => setEditing(false)}
+                  onClick={() => setDecision(null)}
                 >
                   {zh ? '取消' : 'Cancel'}
                 </button>
@@ -192,10 +197,10 @@ export function SnapshotDetails({
                 <input value={reason} maxLength={200} onChange={(e) => setReason(e.target.value)} />
               </Field>
               <div className="action-row">
-                <button className="btn btn-secondary" disabled={saving} onClick={() => setConfirming(false)}>
+                <button className="btn btn-secondary" disabled={saving} onClick={() => setDecision(null)}>
                   {zh ? '取消' : 'Cancel'}
                 </button>
-                <button className="btn btn-danger" disabled={saving} onClick={() => void save(true)}>
+                <button className="btn btn-danger" disabled={saving} onClick={() => void save()}>
                   {zh ? '确认撤销' : 'Confirm revoke'}
                 </button>
               </div>

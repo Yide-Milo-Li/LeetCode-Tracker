@@ -10,8 +10,8 @@ interface ProgressPreviewSectionProps {
   step: number;
   steps: string[];
   preview: ProgressImportPreview;
-  confirmed: Set<string>;
-  setConfirmed: React.Dispatch<React.SetStateAction<Set<string>>>;
+  confirmed: Map<string, number>;
+  setConfirmed: React.Dispatch<React.SetStateAction<Map<string, number>>>;
   frozen: boolean;
   busy: 'format' | 'preview' | 'commit' | null;
   uncertain: boolean;
@@ -48,7 +48,7 @@ export const ProgressPreviewSection: React.FC<ProgressPreviewSectionProps> = ({
 
   const eligible =
     preview.items.filter(
-      (item) => item.allowedToCommit || (item.action === 'conflict' && confirmed.has(item.frontendId)),
+      (item, index) => item.allowedToCommit || confirmed.get(item.frontendId) === index,
     ).length;
 
   return (
@@ -116,17 +116,21 @@ export const ProgressPreviewSection: React.FC<ProgressPreviewSectionProps> = ({
                 <input
                   type="checkbox"
                   disabled={step === 3 || frozen}
-                  checked={confirmed.has(item.frontendId)}
+                  checked={confirmed.get(item.frontendId) === index}
                   onChange={(e) => {
                     const checked = e.target.checked;
                     setConfirmed((old) => {
-                      const next = new Set(old);
-                      checked ? next.add(item.frontendId) : next.delete(item.frontendId);
+                      const next = new Map(old);
+                      if (checked) next.set(item.frontendId, index);
+                      else next.delete(item.frontendId);
                       return next;
                     });
                   }}
                 />
-                {zh
+                {item.conflictType === 'intra_batch_contradiction'
+                  ? (zh ? `为 #${item.frontendId} 只采用这项观测（${item.incomingSnapshot.lastSubmittedAt}，${item.incomingSnapshot.lastResult}，${item.incomingSnapshot.totalSubmissions} 次）`
+                    : `Use only this observation for #${item.frontendId} (${item.incomingSnapshot.lastSubmittedAt}, ${item.incomingSnapshot.lastResult}, ${item.incomingSnapshot.totalSubmissions} submissions)`)
+                  : zh
                   ? '我已核对，允许覆盖此题快照'
                   : 'I reviewed this problem and allow its snapshot to be replaced'}
               </label>

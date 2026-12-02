@@ -7,7 +7,6 @@ import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { isEventTime } from '../../contracts/src/time.ts';
 import {
-  progressSnapshotSchema,
   updateProgressSnapshotSchema,
   progressImportPreviewRequestSchema,
   progressImportSummarySchema,
@@ -19,32 +18,41 @@ import {
   type ProgressImportPreview,
   type ProgressImportPreviewRequest,
   type ProgressImportSummary,
-  type ProgressConflictType,
   type TimePrecision,
 } from '../../contracts/src/practice.ts';
 import type { CatalogProblem } from '../../contracts/src/sync.ts';
 
+// Audit the row that was actually written, including its new version and active/revoked state.
+const insertSnapshotVersion = `
+  INSERT INTO progress_snapshot_history (
+    id, question_id, version, last_submitted_at, time_precision, last_result,
+    total_submissions, source, status, recorded_at, import_id, reason
+  )
+  SELECT ?, question_id, version, last_submitted_at, time_precision, last_result,
+    total_submissions, source, status, updated_at, ?, ?
+  FROM progress_snapshots WHERE question_id = ?
+`;
+
 /**
- * Retrieve current progress snapshot by questionId or frontend ID.
+ * Read the exact catalog primary key, including a revoked snapshot.
  */
 export function getProgressSnapshot(
   db: DatabaseSync,
-  questionIdOrFrontendId: string
+  questionId: string
 ): ProgressSnapshot | null {
   const row = db
     .prepare(
       `
     SELECT
       ps.question_id, ps.last_submitted_at, ps.time_precision, ps.last_result,
-      ps.total_submissions, ps.has_accepted, ps.source, ps.version, ps.status, ps.updated_at,
+      CAST(ps.total_submissions AS REAL) AS total_submissions, ps.has_accepted, ps.source, ps.version, ps.status, ps.updated_at,
       p.frontend_question_id, p.title as problem_title, p.difficulty
     FROM progress_snapshots ps
     JOIN problems p ON ps.question_id = p.question_id
-    WHERE ps.question_id = ? OR p.frontend_question_id = ?
-    LIMIT 1
+    WHERE ps.question_id = ?
   `
     )
-    .get(questionIdOrFrontendId, questionIdOrFrontendId) as
+    .get(questionId) as
     | {
         question_id: string;
         last_submitted_at: string;
@@ -64,7 +72,9 @@ export function getProgressSnapshot(
 
   if (!row) return null;
 
-  return progressSnapshotSchema.parse({
+  // Older imports could store a fractional count or a blank result. Show the
+  // recorded values so the user can correct or revoke that exact version.
+  return {
     questionId: row.question_id,
     questionFrontendId: row.frontend_question_id,
     problemTitle: row.problem_title,
@@ -78,7 +88,7 @@ export function getProgressSnapshot(
     version: row.version,
     status: row.status,
     updatedAt: row.updated_at,
-  });
+  };
 }
 
 /**
@@ -105,7 +115,7 @@ export function queryProgressSnapshots(
       `
     SELECT
       ps.question_id, ps.last_submitted_at, ps.time_precision, ps.last_result,
-      ps.total_submissions, ps.has_accepted, ps.source, ps.version, ps.status, ps.updated_at,
+      CAST(ps.total_submissions AS REAL) AS total_submissions, ps.has_accepted, ps.source, ps.version, ps.status, ps.updated_at,
       p.frontend_question_id, p.title as problem_title, p.difficulty
     FROM progress_snapshots ps
     JOIN problems p ON ps.question_id = p.question_id
@@ -167,96 +177,69 @@ export function updateProgressSnapshotTransaction(
     correction: boolean,
     now: number
   ) => void,
-  incrementPracticeRevisionFn: () => number,
-  defaultTimezone: string | null
+  incrementPracticeRevisionFn: () => number
 ): void {
   const validated = updateProgressSnapshotSchema.parse(input);
   const now = Date.now();
-  const lastSubmittedAt = validated.lastSubmittedAt ?? existing.lastSubmittedAt;
   const timePrecision = validated.timePrecision ?? existing.timePrecision;
-
-  if (!isEventTime(lastSubmittedAt, timePrecision)) {
-    throw new Error('Invalid event date, precision or UTC offset');
+  const submittedAt = validated.lastSubmittedAt ?? existing.lastSubmittedAt;
+  if (!isEventTime(submittedAt, timePrecision)) {
+    throw new SnapshotWriteError('INVALID_REQUEST', 'Invalid event date, precision or UTC offset.');
   }
+  const sameTime = sameEventTime(existing, { lastSubmittedAt: submittedAt, timePrecision });
+  const lastSubmittedAt = sameTime ? existing.lastSubmittedAt : submittedAt;
 
-  const lastResult = validated.lastResult ?? existing.lastResult;
-  const totalSubmissions =
-    validated.totalSubmissions !== undefined
-      ? validated.totalSubmissions
-      : existing.totalSubmissions;
+  const lastResult = validated.lastResult?.trim() ?? existing.lastResult;
+  const totalSubmissions = validated.totalSubmissions ?? existing.totalSubmissions;
+  if (!lastResult.trim() || !Number.isSafeInteger(totalSubmissions) || totalSubmissions < 0) {
+    throw new SnapshotWriteError('INVALID_REQUEST', 'Enter a result and a non-negative whole submission count.');
+  }
   const newVersion = existing.version + 1;
-  const hasAccepted =
-    lastResult === 'Accepted'
-      ? 1
-      : validated.lastResult !== undefined
-        ? 0
-        : existing.hasAccepted
-          ? 1
-          : 0;
-
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    db.prepare(
-      `
-      INSERT INTO progress_snapshot_history (
-        id, question_id, version, last_submitted_at, time_precision, last_result,
-        total_submissions, source, status, recorded_at, import_id, reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-    `
-    ).run(
-      randomUUID(),
-      existing.questionId,
-      existing.version,
-      existing.lastSubmittedAt,
-      existing.timePrecision,
-      existing.lastResult,
-      existing.totalSubmissions,
-      existing.source,
-      existing.status,
-      now,
-      validated.reason || 'manual_correction'
-    );
-
-    db.prepare(
-      `
-      UPDATE progress_snapshots SET
-        last_submitted_at = ?,
-        time_precision = ?,
-        last_result = ?,
-        total_submissions = ?,
-        has_accepted = ?,
-        version = ?,
-        updated_at = ?
-      WHERE question_id = ?
-    `
-    ).run(
-      lastSubmittedAt,
-      timePrecision,
-      lastResult,
-      totalSubmissions,
-      hasAccepted,
-      newVersion,
-      now,
-      existing.questionId
-    );
-
-    recordSnapshotSuccessFn(
-      existing.questionId,
-      newVersion,
-      lastSubmittedAt,
-      timePrecision,
-      lastResult,
-      validated.sourceTimezone ?? defaultTimezone,
-      true,
-      now
-    );
-
-    incrementPracticeRevisionFn();
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
+  const previousZone = db.prepare('SELECT source_timezone FROM progress_snapshots WHERE question_id=?')
+    .get(existing.questionId)!.source_timezone as string | null;
+  const zone = validated.sourceTimezone === undefined ? previousZone : validated.sourceTimezone;
+  const evidenceChanged = !sameTime || lastResult !== existing.lastResult || zone !== previousZone;
+  let hasAccepted = existing.hasAccepted;
+  if (evidenceChanged) {
+    if (existing.lastResult === 'Accepted') {
+      // Count-only versions do not create evidence. Replace just the success
+      // for the edited observation, retaining earlier independently observed days.
+      db.prepare(`DELETE FROM snapshot_successes WHERE question_id=? AND version=(
+        SELECT MAX(version) FROM snapshot_successes WHERE question_id=? AND event_time=? AND precision=?
+      )`).run(existing.questionId, existing.questionId, existing.lastSubmittedAt, existing.timePrecision);
+      hasAccepted = Boolean(db.prepare('SELECT 1 FROM snapshot_successes WHERE question_id=? LIMIT 1').get(existing.questionId));
+    }
+    hasAccepted = hasAccepted || lastResult === 'Accepted';
   }
+
+  db.prepare(
+    `
+    UPDATE progress_snapshots SET
+      last_submitted_at = ?,
+      time_precision = ?,
+      last_result = ?,
+      total_submissions = ?,
+      has_accepted = ?,
+      version = ?,
+      updated_at = ?
+    WHERE question_id = ?
+  `
+  ).run(
+    lastSubmittedAt,
+    timePrecision,
+    lastResult,
+    totalSubmissions,
+    Number(hasAccepted),
+    newVersion,
+    now,
+    existing.questionId
+  );
+
+  if (evidenceChanged) {
+    recordSnapshotSuccessFn(existing.questionId, newVersion, lastSubmittedAt, timePrecision, lastResult, zone, false, now);
+  }
+  db.prepare(insertSnapshotVersion).run(randomUUID(), null, validated.reason || 'manual_correction', existing.questionId);
+  incrementPracticeRevisionFn();
 }
 
 /**
@@ -271,49 +254,22 @@ export function revokeProgressSnapshotTransaction(
   const now = Date.now();
   const newVersion = existing.version + 1;
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    db.prepare(
-      `
-      INSERT INTO progress_snapshot_history (
-        id, question_id, version, last_submitted_at, time_precision, last_result,
-        total_submissions, source, status, recorded_at, import_id, reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+  db.prepare(
     `
-    ).run(
-      randomUUID(),
-      existing.questionId,
-      existing.version,
-      existing.lastSubmittedAt,
-      existing.timePrecision,
-      existing.lastResult,
-      existing.totalSubmissions,
-      existing.source,
-      'revoked',
-      now,
-      reason
-    );
+    UPDATE progress_snapshots SET
+      status = 'revoked',
+      has_accepted = 0,
+      version = ?,
+      updated_at = ?
+    WHERE question_id = ?
+  `
+  ).run(newVersion, now, existing.questionId);
 
-    db.prepare(
-      `
-      UPDATE progress_snapshots SET
-        status = 'revoked',
-        has_accepted = 0,
-        version = ?,
-        updated_at = ?
-      WHERE question_id = ?
-    `
-    ).run(newVersion, now, existing.questionId);
+  db.prepare('DELETE FROM snapshot_successes WHERE question_id=?').run(existing.questionId);
+  db.prepare(insertSnapshotVersion).run(randomUUID(), null, reason, existing.questionId);
+  reconcileGoalEvidence(db, existing.questionId, now);
 
-    db.prepare('DELETE FROM snapshot_successes WHERE question_id=?').run(existing.questionId);
-    reconcileGoalEvidence(db, existing.questionId, now);
-
-    incrementPracticeRevisionFn();
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
+  incrementPracticeRevisionFn();
 }
 
 /**
@@ -329,7 +285,7 @@ export function getProgressSnapshotHistory(
     SELECT
       id, question_id as questionId, version, last_submitted_at as lastSubmittedAt,
       time_precision as timePrecision, last_result as lastResult,
-      total_submissions as totalSubmissions, source, status,
+      CAST(total_submissions AS REAL) as totalSubmissions, source, status,
       recorded_at as recordedAt, import_id as importId, reason
     FROM progress_snapshot_history
     WHERE question_id = ?
@@ -339,14 +295,44 @@ export function getProgressSnapshotHistory(
     .all(questionId) as ProgressSnapshotHistory[];
 }
 
-interface ParsedCandidate {
-  index: number;
-  frontendId: string;
-  rawSnippet?: string;
-  lastSubmittedAt: string;
-  timePrecision: TimePrecision;
-  lastResult: string;
-  totalSubmissions: number;
+type Observation = ProgressPreviewItem['incomingSnapshot'];
+
+type EventTime = Pick<Observation, 'lastSubmittedAt' | 'timePrecision'>;
+function sameEventTime(a: EventTime, b: EventTime): boolean {
+  if (a.timePrecision !== b.timePrecision) return false;
+  return a.lastSubmittedAt === b.lastSubmittedAt || (a.timePrecision === 'datetime' &&
+    isEventTime(a.lastSubmittedAt, 'datetime') && isEventTime(b.lastSubmittedAt, 'datetime') &&
+    Date.parse(a.lastSubmittedAt) === Date.parse(b.lastSubmittedAt));
+}
+
+function sameObservation(a: Observation, b: Observation): boolean {
+  return sameEventTime(a, b) && a.lastResult === b.lastResult && a.totalSubmissions === b.totalSubmissions;
+}
+
+/** Compare the selected observation to the current row, including when it came from a contradictory group. */
+function compareObservation(current: ProgressSnapshot | null, incoming: Observation): Pick<ProgressPreviewItem, 'action' | 'conflictType' | 'conflictReason'> {
+  if (!current) return { action: 'insert' };
+  if (current.status === 'revoked') return { action: 'update' };
+  if (sameObservation(current, incoming)) return { action: 'unchanged' };
+  // Preview normalizes incoming instants to UTC. Corrections and older profiles
+  // can retain an explicit offset or an ambiguous local clock.
+  const exact = incoming.timePrecision === 'datetime' && current.timePrecision === 'datetime'
+    && isEventTime(current.lastSubmittedAt, 'datetime');
+  const previous = exact ? new Date(current.lastSubmittedAt).toISOString() : current.lastSubmittedAt.slice(0, 10);
+  const next = exact ? incoming.lastSubmittedAt : incoming.lastSubmittedAt.slice(0, 10);
+  if (next < previous) return {
+    action: 'conflict', conflictType: 'older_date',
+    conflictReason: `Incoming submission (${incoming.lastSubmittedAt}) is older than the current snapshot (${current.lastSubmittedAt}).`,
+  };
+  if (incoming.totalSubmissions < current.totalSubmissions) return {
+    action: 'conflict', conflictType: 'decreased_submissions',
+    conflictReason: `Incoming submission count (${incoming.totalSubmissions}) is lower than current snapshot (${current.totalSubmissions}).`,
+  };
+  if (next.slice(0, 10) === previous.slice(0, 10) && incoming.totalSubmissions === current.totalSubmissions && incoming.lastResult !== current.lastResult) return {
+    action: 'conflict', conflictType: 'conflicting_result_same_date_count',
+    conflictReason: `Same submission date and count, but differing result ('${incoming.lastResult}' vs '${current.lastResult}').`,
+  };
+  return { action: 'update' };
 }
 
 /**
@@ -367,27 +353,28 @@ export function previewProgressImport(
     parsed.resolvedOverrides?.filter((r) => r.confirmOverride).map((r) => r.frontendId) ?? []
   );
 
-  const parsedCandidates: ParsedCandidate[] = [];
+  const byFrontendId = new Map<string, { index: number; observation: Observation }[]>();
   const errors: Array<{ index: number; message: string; snippet?: string }> = [];
 
   for (const [idx, c] of parsed.candidates.entries()) {
     try {
+      if (!c.frontendId || c.frontendId.length > 100) throw new Error('Enter a valid problem number.');
       const normDate = normalizeProgressDate(c.lastSubmitted, parsed.batchYear, { now, sourceTimezone });
-      if (c.submissions < 0) {
+      if (!Number.isSafeInteger(c.submissions) || c.submissions < 0) {
         throw new Error(
           `Invalid total submissions: '${c.submissions}'. Must be a non-negative integer.`
         );
       }
-      parsedCandidates.push({
-        index: idx,
-        frontendId: c.frontendId,
-        rawSnippet:
-          c.rawSnippet || `${c.frontendId} | ${c.lastSubmitted} | ${c.lastResult} | ${c.submissions}`,
+      if (!c.lastResult.trim()) throw new Error('Submission result must not be blank.');
+      const group = byFrontendId.get(c.frontendId) ?? [];
+      const observation = {
         lastSubmittedAt: normDate.dateStr,
         timePrecision: normDate.precision,
         lastResult: c.lastResult.trim(),
         totalSubmissions: c.submissions,
-      });
+      };
+      group.push({ index: idx, observation });
+      byFrontendId.set(c.frontendId, group);
     } catch (err) {
       errors.push({
         index: idx,
@@ -397,199 +384,44 @@ export function previewProgressImport(
     }
   }
 
-  // Group candidates by frontendId for intra-batch deduplication
-  const byFrontendId = new Map<string, ParsedCandidate[]>();
-  for (const cand of parsedCandidates) {
-    const group = byFrontendId.get(cand.frontendId) ?? [];
-    group.push(cand);
-    byFrontendId.set(cand.frontendId, group);
-  }
-
   const items: ProgressPreviewItem[] = [];
-  let insertCount = 0;
-  let updateCount = 0;
-  let unchangedCount = 0;
-  let conflictCount = 0;
-  let duplicateCount = 0;
-
-  for (const [frontendId, group] of byFrontendId.entries()) {
+  for (const [frontendId, group] of byFrontendId) {
     const problem = getProblemFn(frontendId, 'frontendId');
     if (!problem) {
-      for (const item of group) {
+      for (const { index, observation: incomingSnapshot } of group) {
         items.push({
-          frontendId,
-          action: 'error',
-          conflictType: 'unmatched_problem',
+          frontendId, sourceIndex: index, incomingSnapshot, action: 'error', conflictType: 'unmatched_problem',
           error: `Problem '${frontendId}' was not found in the local catalog. Please import it first.`,
           allowedToCommit: false,
-          incomingSnapshot: {
-            lastSubmittedAt: item.lastSubmittedAt,
-            timePrecision: item.timePrecision,
-            lastResult: item.lastResult,
-            totalSubmissions: item.totalSubmissions,
-          },
         });
       }
       continue;
     }
 
-    // Check intra-batch consistency
-    const first = group[0];
-    const isContradictory = group.some(
-      (g) =>
-        g.lastSubmittedAt !== first.lastSubmittedAt ||
-        g.lastResult !== first.lastResult ||
-        g.totalSubmissions !== first.totalSubmissions
-    );
-
-    if (isContradictory) {
-      conflictCount += group.length;
-      for (const item of group) {
-        items.push({
-          frontendId,
-          questionId: problem.questionId,
-          problemTitle: problem.title,
-          difficulty: problem.difficulty,
-          action: 'conflict',
-          conflictType: 'intra_batch_contradiction',
-          conflictReason: `Multiple contradictory entries for problem '${frontendId}' in the same batch.`,
-          allowedToCommit: false,
-          incomingSnapshot: {
-            lastSubmittedAt: item.lastSubmittedAt,
-            timePrecision: item.timePrecision,
-            lastResult: item.lastResult,
-            totalSubmissions: item.totalSubmissions,
-          },
-        });
-      }
-      continue;
-    }
-
-    // Duplicate identical records within batch: keep first, mark rest as duplicate
-    if (group.length > 1) {
-      duplicateCount += group.length - 1;
-      for (let i = 1; i < group.length; i++) {
-        items.push({
-          frontendId,
-          questionId: problem.questionId,
-          problemTitle: problem.title,
-          difficulty: problem.difficulty,
-          action: 'duplicate',
-          allowedToCommit: false,
-          incomingSnapshot: {
-            lastSubmittedAt: group[i].lastSubmittedAt,
-            timePrecision: group[i].timePrecision,
-            lastResult: group[i].lastResult,
-            totalSubmissions: group[i].totalSubmissions,
-          },
-        });
-      }
-    }
-
-    // Evaluate the representative item against the database
-    const rep = first;
-    const current = getProgressSnapshot(db, problem.questionId);
-
-    if (!current || current.status === 'revoked') {
-      insertCount++;
-      items.push({
-        frontendId,
-        questionId: problem.questionId,
-        problemTitle: problem.title,
-        difficulty: problem.difficulty,
-        action: 'insert',
-        allowedToCommit: true,
-        incomingSnapshot: {
-          lastSubmittedAt: rep.lastSubmittedAt,
-          timePrecision: rep.timePrecision,
-          lastResult: rep.lastResult,
-          totalSubmissions: rep.totalSubmissions,
-        },
-      });
-      continue;
-    }
-
-    const curSnap = {
-      lastSubmittedAt: current.lastSubmittedAt,
-      timePrecision: current.timePrecision,
-      lastResult: current.lastResult,
-      totalSubmissions: current.totalSubmissions,
+    const { questionId, title: problemTitle, difficulty } = problem;
+    const current = getProgressSnapshot(db, questionId);
+    const identity = { frontendId, questionId, problemTitle, difficulty };
+    const currentSnapshot = current && {
+      lastSubmittedAt: current.lastSubmittedAt, timePrecision: current.timePrecision,
+      lastResult: current.lastResult, totalSubmissions: current.totalSubmissions,
     };
-    const inSnap = {
-      lastSubmittedAt: rep.lastSubmittedAt,
-      timePrecision: rep.timePrecision,
-      lastResult: rep.lastResult,
-      totalSubmissions: rep.totalSubmissions,
-    };
-
-    // Identical fields -> unchanged
-    if (
-      curSnap.lastSubmittedAt === inSnap.lastSubmittedAt &&
-      curSnap.lastResult === inSnap.lastResult &&
-      curSnap.totalSubmissions === inSnap.totalSubmissions
-    ) {
-      unchangedCount++;
-      items.push({
-        frontendId,
-        questionId: problem.questionId,
-        problemTitle: problem.title,
-        difficulty: problem.difficulty,
-        action: 'unchanged',
-        currentSnapshot: curSnap,
-        incomingSnapshot: inSnap,
-        allowedToCommit: true,
-      });
-      continue;
+    const distinct: Observation[] = [];
+    for (const { observation } of group) {
+      if (distinct.some(other => sameObservation(other, observation))) {
+        items.push({ ...identity, incomingSnapshot: observation, action: 'duplicate', allowedToCommit: false });
+      } else {
+        distinct.push(observation);
+      }
     }
 
-    // Compare dates & counts
-    const curDate = curSnap.lastSubmittedAt.slice(0, 10);
-    const inDate = inSnap.lastSubmittedAt.slice(0, 10);
-
-    let conflictReason: string | undefined;
-    let conflictType: ProgressConflictType | undefined;
-
-    if (inDate < curDate) {
-      conflictType = 'older_date';
-      conflictReason = `Incoming submission date (${inDate}) is older than current snapshot date (${curDate}).`;
-    } else if (inSnap.totalSubmissions < curSnap.totalSubmissions) {
-      conflictType = 'decreased_submissions';
-      conflictReason = `Incoming submission count (${inSnap.totalSubmissions}) is lower than current snapshot (${curSnap.totalSubmissions}).`;
-    } else if (
-      inDate === curDate &&
-      inSnap.totalSubmissions === curSnap.totalSubmissions &&
-      inSnap.lastResult !== curSnap.lastResult
-    ) {
-      conflictType = 'conflicting_result_same_date_count';
-      conflictReason = `Same submission date and count, but differing result ('${inSnap.lastResult}' vs '${curSnap.lastResult}').`;
-    }
-
-    if (conflictType) {
-      conflictCount++;
-      const isConfirmed = resolvedSet.has(frontendId);
+    for (const incomingSnapshot of distinct) {
+      const comparison = distinct.length > 1
+        ? { action: 'conflict' as const, conflictType: 'intra_batch_contradiction' as const,
+            conflictReason: `Choose one observation for problem '${frontendId}'.` }
+        : compareObservation(current, incomingSnapshot);
       items.push({
-        frontendId,
-        questionId: problem.questionId,
-        problemTitle: problem.title,
-        difficulty: problem.difficulty,
-        action: 'conflict',
-        conflictType,
-        conflictReason,
-        allowedToCommit: isConfirmed,
-        currentSnapshot: curSnap,
-        incomingSnapshot: inSnap,
-      });
-    } else {
-      updateCount++;
-      items.push({
-        frontendId,
-        questionId: problem.questionId,
-        problemTitle: problem.title,
-        difficulty: problem.difficulty,
-        action: 'update',
-        allowedToCommit: true,
-        currentSnapshot: curSnap,
-        incomingSnapshot: inSnap,
+        ...identity, incomingSnapshot, ...(currentSnapshot ? { currentSnapshot } : {}), ...comparison,
+        allowedToCommit: comparison.action !== 'conflict' || (distinct.length === 1 && resolvedSet.has(frontendId)),
       });
     }
   }
@@ -606,25 +438,66 @@ export function previewProgressImport(
     expiresAt: now + 30 * 60 * 1000,
     totalCandidates: parsed.candidates.length,
     validCount,
-    insertCount,
-    updateCount,
-    unchangedCount,
-    conflictCount,
-    duplicateCount,
+    insertCount: items.filter(item => item.action === 'insert').length,
+    updateCount: items.filter(item => item.action === 'update').length,
+    unchangedCount: items.filter(item => item.action === 'unchanged').length,
+    conflictCount: items.filter(item => item.action === 'conflict').length,
+    duplicateCount: items.filter(item => item.action === 'duplicate').length,
     errorCount,
     items,
     errors,
   };
 }
 
-/**
- * Commit a validated progress import preview atomically.
- */
+export class SnapshotWriteError extends Error {
+  readonly code: 'SNAPSHOT_NOT_FOUND' | 'SNAPSHOT_VERSION_MISMATCH' | 'INVALID_REQUEST';
+  constructor(code: SnapshotWriteError['code'], message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export class ProgressImportError extends Error {
+  readonly code: 'INVALID_SELECTION' | 'DATABASE_CHANGED';
+  constructor(code: ProgressImportError['code'], message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** Bind consent to rows of the saved preview before any part of the batch is written. */
+export function selectProgressItems(preview: ProgressImportPreview, frontendIds: string[], itemIndexes: number[]): ProgressPreviewItem[] {
+  const ids = new Set(frontendIds);
+  const indexes = new Set(itemIndexes);
+  for (const index of indexes) {
+    if (preview.items[index]?.action !== 'conflict') {
+      throw new ProgressImportError('INVALID_SELECTION', 'Select a conflict from this preview.');
+    }
+  }
+  const chosen = new Set<string>();
+  const items = preview.items.filter((item, index) => {
+    if (item.action !== 'conflict') return item.allowedToCommit;
+    if (ids.has(item.frontendId) && item.conflictType === 'intra_batch_contradiction') {
+      throw new ProgressImportError('INVALID_SELECTION', `Select one observation for problem '${item.frontendId}' by its preview item index.`);
+    }
+    if (!item.allowedToCommit && !ids.has(item.frontendId) && !indexes.has(index)) return false;
+    if (chosen.has(item.frontendId)) {
+      throw new ProgressImportError('INVALID_SELECTION', `Select only one observation for problem '${item.frontendId}'.`);
+    }
+    chosen.add(item.frontendId);
+    return true;
+  });
+  if (!items.length) throw new ProgressImportError('INVALID_SELECTION', 'Cannot commit progress import with no valid committable records.');
+  return items;
+}
+
+/** Commit a validated progress import preview atomically. */
 export function commitProgressImportTransaction(
   db: DatabaseSync,
   previewId: string,
   preview: ProgressImportPreview,
   toCommit: ProgressPreviewItem[],
+  checkRevisions: () => void,
   recordSnapshotSuccessFn: (
     questionId: string,
     version: number,
@@ -644,6 +517,12 @@ export function commitProgressImportTransaction(
 
   db.exec('BEGIN IMMEDIATE;');
   try {
+    // Another connection may have committed while the pre-import backup was running.
+    if (getProgressImportResult(db, previewId)) {
+      db.exec('COMMIT;');
+      return;
+    }
+    checkRevisions();
     const insertSnapStmt = db.prepare(`
       INSERT INTO progress_snapshots (
         question_id, last_submitted_at, time_precision, last_result, total_submissions,
@@ -664,98 +543,40 @@ export function commitProgressImportTransaction(
       WHERE question_id = ?
     `);
 
-    const insertHistoryStmt = db.prepare(`
-      INSERT INTO progress_snapshot_history (
-        id, question_id, version, last_submitted_at, time_precision, last_result,
-        total_submissions, source, status, recorded_at, import_id, reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'leetcode_progress', 'active', ?, ?, ?)
-    `);
+    const insertHistoryStmt = db.prepare(insertSnapshotVersion);
 
     for (const item of toCommit) {
-      if (!item.questionId) continue;
-
-      if (item.action === 'insert') {
-        inserted++;
-        const hasAccepted = item.incomingSnapshot.lastResult === 'Accepted' ? 1 : 0;
-        insertSnapStmt.run(
-          item.questionId,
-          item.incomingSnapshot.lastSubmittedAt,
-          item.incomingSnapshot.timePrecision,
-          item.incomingSnapshot.lastResult,
-          item.incomingSnapshot.totalSubmissions,
-          hasAccepted,
-          now
-        );
-
-        recordSnapshotSuccessFn(
-          item.questionId,
-          1,
-          item.incomingSnapshot.lastSubmittedAt,
-          item.incomingSnapshot.timePrecision,
-          item.incomingSnapshot.lastResult,
-          preview.sourceTimezone ?? null,
-          true,
-          now
-        );
-
-        insertHistoryStmt.run(
-          randomUUID(),
-          item.questionId,
-          1,
-          item.incomingSnapshot.lastSubmittedAt,
-          item.incomingSnapshot.timePrecision,
-          item.incomingSnapshot.lastResult,
-          item.incomingSnapshot.totalSubmissions,
-          now,
-          previewId,
-          'initial_import'
-        );
-      } else if (item.action === 'update' || item.action === 'conflict') {
-        updated++;
-        const existing = getProgressSnapshot(db, item.questionId);
-        const hasAccepted =
-          (item.action !== 'conflict' && existing?.hasAccepted) ||
-          item.incomingSnapshot.lastResult === 'Accepted'
-            ? 1
-            : 0;
-        const newVersion = (existing?.version ?? 0) + 1;
-
-        updateSnapStmt.run(
-          item.incomingSnapshot.lastSubmittedAt,
-          item.incomingSnapshot.timePrecision,
-          item.incomingSnapshot.lastResult,
-          item.incomingSnapshot.totalSubmissions,
-          hasAccepted,
-          now,
-          item.questionId
-        );
-
-        recordSnapshotSuccessFn(
-          item.questionId,
-          newVersion,
-          item.incomingSnapshot.lastSubmittedAt,
-          item.incomingSnapshot.timePrecision,
-          item.incomingSnapshot.lastResult,
-          preview.sourceTimezone ?? null,
-          item.action === 'conflict',
-          now
-        );
-
-        insertHistoryStmt.run(
-          randomUUID(),
-          item.questionId,
-          newVersion,
-          item.incomingSnapshot.lastSubmittedAt,
-          item.incomingSnapshot.timePrecision,
-          item.incomingSnapshot.lastResult,
-          item.incomingSnapshot.totalSubmissions,
-          now,
-          previewId,
-          item.action === 'conflict' ? 'confirmed_conflict_override' : 'import_update'
-        );
-      } else {
+      const { questionId, incomingSnapshot: observation } = item;
+      if (!questionId) throw new Error('Committable observation has no catalog identity.');
+      const existing = getProgressSnapshot(db, questionId);
+      const { action } = compareObservation(existing, observation);
+      if (action === 'unchanged') {
         unchanged++;
+        continue;
       }
+
+      const reactivating = existing?.status === 'revoked';
+      const correction = reactivating || action === 'conflict';
+      const accepted = observation.lastResult === 'Accepted' || (!correction && existing?.hasAccepted === true);
+      const version = (existing?.version ?? 0) + 1;
+      if (existing) {
+        updated += Number(updateSnapStmt.run(
+          observation.lastSubmittedAt, observation.timePrecision, observation.lastResult,
+          observation.totalSubmissions, Number(accepted), now, questionId
+        ).changes);
+      } else {
+        inserted += Number(insertSnapStmt.run(
+          questionId, observation.lastSubmittedAt, observation.timePrecision, observation.lastResult,
+          observation.totalSubmissions, Number(accepted), now
+        ).changes);
+      }
+      recordSnapshotSuccessFn(
+        questionId, version, observation.lastSubmittedAt, observation.timePrecision, observation.lastResult,
+        preview.sourceTimezone ?? null, correction, now
+      );
+      const reason = reactivating ? 'import_reactivation' : item.action === 'conflict' ? 'confirmed_conflict_override'
+        : existing ? 'import_update' : 'initial_import';
+      insertHistoryStmt.run(randomUUID(), previewId, reason, questionId);
     }
 
     const hasMutations = inserted > 0 || updated > 0;
@@ -780,7 +601,7 @@ export function commitProgressImportTransaction(
           item.action === 'error'
             ? [
                 {
-                  index,
+                  index: item.sourceIndex ?? index,
                   message: `#${item.frontendId}: ${item.error ?? item.conflictType ?? 'Invalid candidate'}`,
                 },
               ]

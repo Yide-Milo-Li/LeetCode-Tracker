@@ -21,6 +21,8 @@ export interface ProblemExportData {
     notes: string | null;
     timePrecision: string;
   }>;
+  /** Present only for an active imported observation. Manual timeline rows stay separate. */
+  snapshotAccepted?: boolean;
   customNote: string | null;
   reviewStage: number | null;
 }
@@ -33,6 +35,16 @@ import {
 } from '../../contracts/src/notes.ts';
 export { formatProblemFilename, formatNotionCard };
 
+function problemStatus(totalPractices: number, completed: boolean, snapshotAccepted?: boolean) {
+  if (completed || snapshotAccepted) return 'Solved';
+  return totalPractices > 0 || snapshotAccepted !== undefined ? 'Attempted' : 'Not Started';
+}
+
+const activeSnapshotJoin = "LEFT JOIN progress_snapshots ps ON ps.question_id = p.question_id AND ps.status = 'active'";
+const practicedFilter = `WHERE ps.question_id IS NOT NULL OR EXISTS (
+  SELECT 1 FROM practice_records pr WHERE pr.question_id = p.question_id AND pr.status = 'active'
+)`;
+
 /**
  * Generate a complete Markdown note for a problem with YAML frontmatter,
  * practice timeline, and structured deep reflection sections.
@@ -40,11 +52,8 @@ export { formatProblemFilename, formatNotionCard };
  */
 export function generateProblemMarkdown(data: ProblemExportData, lang: 'en' | 'zh' = 'en'): string {
   const isZh = lang === 'zh';
-  const hasAccepted = data.practices.some((p) => p.completed);
-  const status = hasAccepted ? 'Solved' : data.practices.length > 0 ? 'Attempted' : 'Not Started';
-  const statusDisplay = isZh
-    ? (hasAccepted ? '已解决' : data.practices.length > 0 ? '尝试中' : '未开始')
-    : status;
+  const status = problemStatus(data.practices.length, data.practices.some(p => p.completed), data.snapshotAccepted);
+  const statusDisplay = isZh ? { Solved: '已解决', Attempted: '尝试中', 'Not Started': '未开始' }[status] : status;
   const lastPractice = data.practices.length > 0 ? data.practices[0] : null;
 
   // 1. YAML Frontmatter
@@ -231,7 +240,7 @@ In your daily notes or topic notes, you can link directly to any problem using \
 /**
  * Generate standard CSVs for Notion Database import.
  */
-export function generateNotionCsvs(db: DatabaseSync): {
+export function generateNotionCsvs(db: DatabaseSync, scope: 'all' | 'practiced' = 'all'): {
   problemsSummaryCsv: string;
   practiceHistoryCsv: string;
 } {
@@ -248,17 +257,13 @@ export function generateNotionCsvs(db: DatabaseSync): {
          (SELECT count(*) FROM practice_records pr WHERE pr.question_id = p.question_id AND pr.status = 'active') AS totalPractices,
          (SELECT max(pr.practiced_at) FROM practice_records pr WHERE pr.question_id = p.question_id AND pr.status = 'active') AS lastPracticedAt,
          (SELECT pr.notes FROM practice_records pr WHERE pr.question_id = p.question_id AND pr.status = 'active' AND pr.notes IS NOT NULL ORDER BY pr.practiced_at DESC LIMIT 1) AS latestNotes,
-         (
-           SELECT CASE WHEN count(*) > 0 THEN 1 ELSE 0 END
-           FROM (
-             SELECT 1 FROM practice_records pr WHERE pr.question_id = p.question_id AND pr.completed = 1 AND pr.status = 'active'
-             UNION ALL
-             SELECT 1 FROM progress_snapshots ps WHERE ps.question_id = p.question_id AND ps.has_accepted = 1 AND ps.status = 'active'
-           )
-         ) AS hasAccepted,
+         EXISTS (SELECT 1 FROM practice_records pr WHERE pr.question_id = p.question_id AND pr.completed = 1 AND pr.status = 'active') AS completedPractice,
+         ps.has_accepted AS snapshotAccepted,
          (SELECT payload_json FROM problem_review_state prs WHERE prs.question_id = p.question_id) AS reviewPayload
        FROM problems p
        LEFT JOIN problem_notes n ON n.question_id = p.question_id
+       ${activeSnapshotJoin}
+       ${scope === 'practiced' ? practicedFilter : ''}
        ORDER BY CAST(p.frontend_question_id AS INTEGER) ASC`
     )
     .all() as Array<{
@@ -271,7 +276,8 @@ export function generateNotionCsvs(db: DatabaseSync): {
       totalPractices: number;
       lastPracticedAt: string | null;
       latestNotes: string | null;
-      hasAccepted: number;
+      completedPractice: number;
+      snapshotAccepted: number | null;
       reviewPayload: string | null;
     }>;
 
@@ -324,7 +330,7 @@ export function generateNotionCsvs(db: DatabaseSync): {
         // ignore
       }
     }
-    const status = p.hasAccepted === 1 ? 'Solved' : p.totalPractices > 0 ? 'Attempted' : 'Not Started';
+    const status = problemStatus(p.totalPractices, Boolean(p.completedPractice), p.snapshotAccepted === null ? undefined : Boolean(p.snapshotAccepted));
     const tagsStr = (tagMap.get(p.questionId) ?? []).join(', ');
     const effectiveCustomNote = hasMeaningfulNoteContent(p.customNote) ? p.customNote : null;
     const noteText = (effectiveCustomNote || p.latestNotes || '').trim();
@@ -471,23 +477,16 @@ export function generateKnowledgeZip(
   return buildZipArchive(generateKnowledgeEntries(db, scope, lang));
 }
 
-/**
- * Build the knowledge base files (Markdown problems, README Dataview index and
- * Notion CSVs) as relative paths with contents, for a ZIP or a directory.
- */
-export function generateKnowledgeEntries(
-  db: DatabaseSync,
-  scope: 'all' | 'practiced' = 'all',
-  lang: 'en' | 'zh' = 'en'
-): Array<{ name: string; content: string }> {
-  let whereSql = '';
-  if (scope === 'practiced') {
-    whereSql = `WHERE (
-      EXISTS (SELECT 1 FROM practice_records pr WHERE pr.question_id = p.question_id AND pr.status = 'active')
-      OR EXISTS (SELECT 1 FROM progress_snapshots ps WHERE ps.question_id = p.question_id AND ps.status = 'active')
-    )`;
-  }
+type KnowledgeFile = { name: string; content: string };
 
+/** Single-note downloads and vaults use the same complete timeline and review state. */
+export function generateProblemFiles(
+  db: DatabaseSync,
+  scope: 'all' | 'practiced' | { questionId: string },
+  lang: 'en' | 'zh'
+): { files: KnowledgeFile[]; practicedCount: number } {
+  const ids = typeof scope === 'object' ? [scope.questionId] : [];
+  const filter = ids.length ? 'WHERE p.question_id = ?' : scope === 'practiced' ? practicedFilter : '';
   const problems = db
     .prepare(
       `SELECT
@@ -495,20 +494,23 @@ export function generateKnowledgeEntries(
          p.frontend_question_id AS questionFrontendId,
          p.title,
          p.title_slug AS titleSlug,
+         ps.has_accepted AS snapshotAccepted,
          p.difficulty,
          p.url,
          n.content AS customNote,
          (SELECT payload_json FROM problem_review_state prs WHERE prs.question_id = p.question_id) AS reviewPayload
        FROM problems p
        LEFT JOIN problem_notes n ON n.question_id = p.question_id
-       ${whereSql}
+       ${activeSnapshotJoin}
+       ${filter}
        ORDER BY CAST(p.frontend_question_id AS INTEGER) ASC`
     )
-    .all() as Array<{
+    .all(...ids) as Array<{
       questionId: string;
       questionFrontendId: string;
       title: string;
       titleSlug: string;
+      snapshotAccepted: number | null;
       difficulty: 'Easy' | 'Medium' | 'Hard';
       url: string;
       customNote: string | null;
@@ -521,9 +523,10 @@ export function generateKnowledgeEntries(
       `SELECT pt.question_id AS qid, t.name AS tagName
        FROM problem_tags pt
        JOIN tags t ON t.slug = pt.tag_slug
+       ${ids.length ? 'WHERE pt.question_id = ?' : ''}
        ORDER BY t.name ASC`
     )
-    .all() as Array<{ qid: string; tagName: string }>;
+    .all(...ids) as Array<{ qid: string; tagName: string }>;
 
   const tagMap = new Map<string, string[]>();
   for (const tr of tagRows) {
@@ -544,9 +547,10 @@ export function generateKnowledgeEntries(
          time_precision AS timePrecision
        FROM practice_records
        WHERE status = 'active'
-       ORDER BY practiced_at DESC`
+       ${ids.length ? 'AND question_id = ?' : ''}
+       ORDER BY practiced_at DESC, created_at DESC, id DESC`
     )
-    .all() as Array<{
+    .all(...ids) as Array<{
       qid: string;
       practicedAt: string;
       completed: number;
@@ -568,20 +572,7 @@ export function generateKnowledgeEntries(
     practiceMap.set(pr.qid, arr);
   }
 
-  const entries: Array<{ name: string; content: string }> = [];
-
-  // Active practice records or progress snapshots define whether a problem is practiced
-  const practicedSet = new Set<string>();
-  const activePracticedRows = db
-    .prepare(
-      `SELECT question_id AS qid FROM practice_records WHERE status = 'active'
-       UNION
-       SELECT question_id AS qid FROM progress_snapshots WHERE status = 'active'`
-    )
-    .all() as Array<{ qid: string }>;
-  for (const row of activePracticedRows) {
-    practicedSet.add(row.qid);
-  }
+  const files: KnowledgeFile[] = [];
 
   let practicedCount = 0;
   for (const p of problems) {
@@ -596,7 +587,7 @@ export function generateKnowledgeEntries(
     }
 
     const problemPractices = practiceMap.get(p.questionId) ?? [];
-    if (practicedSet.has(p.questionId)) {
+    if (problemPractices.length > 0 || p.snapshotAccepted !== null) {
       practicedCount++;
     }
 
@@ -609,25 +600,35 @@ export function generateKnowledgeEntries(
       url: p.url,
       tags: tagMap.get(p.questionId) ?? [],
       practices: problemPractices,
+      snapshotAccepted: p.snapshotAccepted === null ? undefined : Boolean(p.snapshotAccepted),
       customNote: p.customNote,
       reviewStage,
     };
 
     const filename = formatProblemFilename(p.questionFrontendId, p.titleSlug);
-    entries.push({
-      name: `problems/${filename}`,
+    files.push({
+      name: filename,
       content: generateProblemMarkdown(data, lang),
     });
   }
+  return { files, practicedCount };
+}
 
-  // Add README.md
+/** Build Markdown, Dataview and Notion files for a ZIP or directory export. */
+export function generateKnowledgeEntries(
+  db: DatabaseSync,
+  scope: 'all' | 'practiced' = 'all',
+  lang: 'en' | 'zh' = 'en'
+): KnowledgeFile[] {
+  const { files, practicedCount } = generateProblemFiles(db, scope, lang);
+  const entries = files.map(file => ({ ...file, name: `problems/${file.name}` }));
   entries.push({
     name: 'README.md',
-    content: generateObsidianReadme(problems.length, practicedCount, lang),
+    content: generateObsidianReadme(files.length, practicedCount, lang),
   });
 
   // Add Notion CSVs
-  const { problemsSummaryCsv, practiceHistoryCsv } = generateNotionCsvs(db);
+  const { problemsSummaryCsv, practiceHistoryCsv } = generateNotionCsvs(db, scope);
   entries.push({
     name: 'notion/problems-summary.csv',
     content: problemsSummaryCsv,

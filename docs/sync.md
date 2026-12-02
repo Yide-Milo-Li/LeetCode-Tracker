@@ -12,6 +12,8 @@ Sync is **one active device at a time** with **complete, immutable snapshots**:
 2. Open Settings → Sync on the device you switch to next. A device with no unpublished changes checks automatically and offers **Receive _device_'s version** when an update is available.
 3. Preview the counts, confirm, and the app replaces local data after a safety backup, then reloads.
 
+Before the first receive, a device with an empty catalog can still have unpublished data. A saved strategy, weekday assignments or a portable setting such as a saved timezone or custom theme will prompt a choice. Choose **Archive mine** to keep that profile in sync history, or **Discard mine** to accept the incoming snapshot with only the local safety backup.
+
 Each device also writes a small status file recording the snapshot it currently holds, so every device lists the others as "up to date" or "not on the latest version". Uploading is not reported as a completed handoff.
 
 Nothing is merged automatically. If more than one version changed independently since the last sync (this device and another, or two other devices publishing before seeing each other), the panel reports a **fork**, lists every competing version, and asks you to choose:
