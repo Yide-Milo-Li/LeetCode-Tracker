@@ -4,7 +4,7 @@ In the installed Windows app, configure providers in Settings. The host supplies
 
 Settings → AI assistant supports Gemini, OpenAI and DeepSeek; model, reasoning and base URL controls sit under **Advanced: model and endpoint**. Supported models are:
 
-- **Google Gemini**: `models/gemini-4-hydrogen`, with no custom-model or fallback-model controls.
+- **Google Gemini**: `models/gemini-4-helium`, with no custom-model or fallback-model controls.
 - **OpenAI**: `gpt-6-luna` (GPT-6 Luna, default) and `gpt-6.1-terra` (GPT-6.1 Terra), with no custom-model or fallback-model controls.
 - **DeepSeek**: `deepseek-flash` (DeepSeek V4.1 Flash), with no custom-model or fallback-model controls.
 
@@ -33,13 +33,13 @@ Automated tests cover this flow against a synthetic in-process authorization ser
 
 ## Defaults and reset behavior
 
-Missing settings may use `GEMINI_API_KEY`, `OPENAI_API_KEY` or `DEEPSEEK_API_KEY`, along with the corresponding `*_MODEL` and `*_REASONING_EFFORT` variables. OpenAI and DeepSeek also recognize `OPENAI_BASE_URL` and `DEEPSEEK_BASE_URL`. A saved, explicitly cleared API key disables that provider, including after restart. Clearing a saved model or provider URL returns to its environment or built-in default. Unsupported `GEMINI_MODEL` values or legacy stored Gemini models (including deprecated `models/gemini-3.8-flash`) fall back to `models/gemini-4-hydrogen`, and unsupported or duplicate stored Gemini fallback models are ignored. Unsupported `OPENAI_MODEL` values or legacy stored OpenAI models fall back to `gpt-6-luna`. DeepSeek application requests always use `deepseek-flash`, including after loading old settings or testing a connection. Legacy stored model fields remain readable for compatibility but cannot override supported application choices. An explicitly empty fallback list stays empty after restart.
+Missing settings may use `GEMINI_API_KEY`, `OPENAI_API_KEY` or `DEEPSEEK_API_KEY`, along with the corresponding `*_MODEL` and `*_REASONING_EFFORT` variables. OpenAI and DeepSeek also recognize `OPENAI_BASE_URL` and `DEEPSEEK_BASE_URL`. A saved, explicitly cleared API key disables that provider, including after restart. Clearing a saved model or provider URL returns to its environment or built-in default. Unsupported `GEMINI_MODEL` values or legacy stored Gemini models (including `models/gemini-4-hydrogen` and `models/gemini-3.8-flash`) fall back to `models/gemini-4-helium`, and unsupported or duplicate stored Gemini fallback models are ignored. Unsupported `OPENAI_MODEL` values or legacy stored OpenAI models fall back to `gpt-6-luna`. DeepSeek application requests always use `deepseek-flash`, including after loading old settings or testing a connection. Legacy stored model fields remain readable for compatibility but cannot override supported application choices. An explicitly empty fallback list stays empty after restart.
 
 ## Reasoning effort controls
 
 Each provider exposes its vendor-accurate reasoning effort options in Settings and sends the corresponding upstream parameter:
 
-- **Google Gemini** (`models/gemini-4-hydrogen`, `thinkingConfig.thinkingLevel`): `LOW`, `MEDIUM`, `HIGH` (default), `XHIGH`.
+- **Google Gemini** (`models/gemini-4-helium`, `thinkingConfig.thinkingLevel`): `LOW`, `MEDIUM`, `HIGH` (default), `XHIGH`.
 - **OpenAI** (`gpt-6-luna`, `gpt-6.1-terra`, `reasoning_effort` on `/chat/completions`): `none`, `low`, `medium` (default), `high`, `xhigh`, `max`.
 - **DeepSeek** (`deepseek-flash`, `reasoning_effort` + `thinking` on `/chat/completions`): `none` (`thinking: { type: "disabled" }`), `low`, `high` (default), `max` (`thinking: { type: "enabled" }` when not `none`).
 

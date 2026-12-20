@@ -8,10 +8,10 @@ export const fixedProviderModels = { openai: 'gpt-6-luna', deepseek: 'deepseek-f
 
 /** Supported Gemini model identifiers. */
 export const supportedGeminiModels = [
-  'models/gemini-4-hydrogen',
+  'models/gemini-4-helium',
 ] as const;
 export type SupportedGeminiModel = (typeof supportedGeminiModels)[number];
-export const defaultGeminiModel: SupportedGeminiModel = 'models/gemini-4-hydrogen';
+export const defaultGeminiModel: SupportedGeminiModel = 'models/gemini-4-helium';
 export const defaultGeminiFallbackModels: readonly SupportedGeminiModel[] = [];
 
 /** Normalize a Gemini model string to its canonical `models/...` identifier, or null if unsupported. */
@@ -85,7 +85,7 @@ export interface ChatGPTModel {
   defaultEffort?: ReasoningEffort;
 }
 
-export const geminiHydrogenReasoningEfforts = ['low', 'medium', 'high', 'xhigh'] as const;
+export const geminiHeliumReasoningEfforts = ['low', 'medium', 'high', 'xhigh'] as const;
 export const openaiLunaReasoningEfforts = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export const deepseekFlashReasoningEfforts = ['none', 'low', 'high', 'max'] as const;
 
@@ -95,7 +95,7 @@ export function getSupportedReasoningEfforts(
   _model?: string | null
 ): readonly ReasoningEffort[] {
   if (provider === 'gemini') {
-    return geminiHydrogenReasoningEfforts;
+    return geminiHeliumReasoningEfforts;
   }
   if (provider === 'openai') {
     return openaiLunaReasoningEfforts;

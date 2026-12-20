@@ -316,7 +316,7 @@ it('switches chat recipients with a preview, keeping the draft, recent turns and
     configured: true, provider: 'deepseek', model: 'deepseek-flash', providers: [
       { provider: 'openai', model: 'account-small', reasoningEffort: 'medium', configured: true, accountModels: true },
       { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'high', configured: true, accountModels: false },
-      { provider: 'gemini', model: 'models/gemini-4-hydrogen', reasoningEffort: 'high', configured: false, accountModels: false },
+      { provider: 'gemini', model: 'models/gemini-4-helium', reasoningEffort: 'high', configured: false, accountModels: false },
     ],
   };
   mock.method(api, 'getChatStatus', async () => status);
@@ -391,7 +391,7 @@ it('switches chat recipients with a preview, keeping the draft, recent turns and
 it('sends the same selected evidence from a restored chat on follow-up and retry with another provider', async () => {
   const providers: NonNullable<ChatStatus['providers']> = [
     { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'high', configured: true, accountModels: false },
-    { provider: 'gemini', model: 'models/gemini-4-hydrogen', reasoningEffort: 'high', configured: true, accountModels: false },
+    { provider: 'gemini', model: 'models/gemini-4-helium', reasoningEffort: 'high', configured: true, accountModels: false },
   ];
   mock.method(api, 'getChatStatus', async () => ({ ...providers[0], providers }));
   const { entries, facts } = handoffFixture('en');
@@ -1090,7 +1090,7 @@ it('sends only the attached problem once data access is turned off', async () =>
 });
 
 it('opens on the asked problem and sends the preset when another view asks', async () => {
-  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'gemini', model: 'models/gemini-4-hydrogen' }));
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'gemini', model: 'models/gemini-4-helium' }));
   const requests = serveChat(answer('ok'));
   const launcher = (ask?: Parameters<typeof ChatLauncher>[0]['ask']) => <ChatLauncher lang="zh" onOpenAiSettings={() => {}} ask={ask} />;
   let view!: ReturnType<typeof render>;
@@ -1208,7 +1208,7 @@ it('drops a preset that was still waiting when the panel closed', async () => {
 });
 
 it('keeps one conversation per problem and a general one, switched from History', async () => {
-  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'gemini', model: 'models/gemini-4-hydrogen' }));
+  mock.method(api, 'getChatStatus', async () => ({ configured: true, provider: 'gemini', model: 'models/gemini-4-helium' }));
   const requests = serveChat([{ type: 'context', context: {} }, { type: 'delta', text: 'ok' }, { type: 'done', provider: 'gemini', model: 'm' }]);
   setChatProblem(rain);
   await openPanel('zh');
@@ -1922,12 +1922,12 @@ it('names the provider in use after Settings change, and sends each question to 
   assert.ok(screen.getByText('What goes to DeepSeek'));
 
   // Changed elsewhere without the panel noticing: the server refuses, and the panel reads it again.
-  status.mock.mockImplementation(async () => ({ configured: true, provider: 'gemini', model: 'models/gemini-4-hydrogen' }) as never);
+  status.mock.mockImplementation(async () => ({ configured: true, provider: 'gemini', model: 'models/gemini-4-helium' }) as never);
   await ask('Explain');
   await waitFor(() => screen.getByRole('alert'));
   assert.equal(requests[0].provider, 'deepseek');
   assert.match(screen.getByRole('alert').textContent ?? '', /provider in Settings changed/);
-  await screen.findByRole('button', { name: /Choose model · Gemini · gemini-4-hydrogen/ });
+  await screen.findByRole('button', { name: /Choose model · Gemini · gemini-4-helium/ });
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Try again' })); });
   await waitFor(() => screen.getByText('ok'));
   assert.equal(requests[1].provider, 'gemini');

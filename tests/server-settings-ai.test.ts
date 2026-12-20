@@ -30,7 +30,7 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
       url: '/api/v1/settings',
       payload: {
         geminiApiKey: 'AIzaSyTestKey123',
-        geminiModel: 'models/gemini-4-hydrogen',
+        geminiModel: 'models/gemini-4-helium',
         geminiFallbackModels: [],
       },
     });
@@ -38,7 +38,7 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
     assert.equal(patchRes.statusCode, 200);
     const patchBody = JSON.parse(patchRes.payload);
     assert.equal(patchBody.geminiApiKey, 'AIzaSyTestKey123');
-    assert.equal(patchBody.geminiModel, 'models/gemini-4-hydrogen');
+    assert.equal(patchBody.geminiModel, 'models/gemini-4-helium');
     assert.deepEqual(patchBody.geminiFallbackModels, []);
 
     // Subsequent GET returns persisted values from SQLite settings table
@@ -46,7 +46,7 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
     assert.equal(getRes.statusCode, 200);
     const getBody = JSON.parse(getRes.payload);
     assert.equal(getBody.geminiApiKey, 'AIzaSyTestKey123');
-    assert.equal(getBody.geminiModel, 'models/gemini-4-hydrogen');
+    assert.equal(getBody.geminiModel, 'models/gemini-4-helium');
     assert.deepEqual(getBody.geminiFallbackModels, []);
   });
 
@@ -79,7 +79,7 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
       url: '/api/v1/settings',
       payload: {
         geminiApiKey: 'new-key-abc',
-        geminiModel: 'models/gemini-4-hydrogen',
+        geminiModel: 'models/gemini-4-helium',
         geminiFallbackModels: [],
       },
     });
@@ -87,7 +87,7 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
     assert.equal(patchRes.statusCode, 200);
     assert.equal(updatedConfigs.length, 1);
     assert.equal(updatedConfigs[0].apiKey, 'new-key-abc');
-    assert.equal(updatedConfigs[0].model, 'models/gemini-4-hydrogen');
+    assert.equal(updatedConfigs[0].model, 'models/gemini-4-helium');
     assert.deepEqual(updatedConfigs[0].fallbackModels, []);
   });
 
@@ -100,13 +100,13 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
 
     const mockAssistant: IGeminiAssistant = {
       formatProgressText: async () => ({ candidates: [], unparsedSnippets: [], model: 'mock' }),
-      getStatus: (): GeminiAssistantStatus => ({ configured: true, model: 'models/gemini-4-hydrogen' }),
+      getStatus: (): GeminiAssistantStatus => ({ configured: true, model: 'models/gemini-4-helium' }),
       testConnection: async (params) => {
         testedWith = params;
         if (shouldSucceed) {
-          return { ok: true, model: params?.model || 'models/gemini-4-hydrogen' };
+          return { ok: true, model: params?.model || 'models/gemini-4-helium' };
         } else {
-          return { ok: false, model: params?.model || 'models/gemini-4-hydrogen', message: 'API key invalid' };
+          return { ok: false, model: params?.model || 'models/gemini-4-helium', message: 'API key invalid' };
         }
       },
     };
@@ -117,20 +117,20 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
     const successRes = await app.inject({
       method: 'POST',
       url: '/api/v1/settings/test-gemini',
-      payload: { apiKey: 'valid-key', model: 'models/gemini-4-hydrogen' },
+      payload: { apiKey: 'valid-key', model: 'models/gemini-4-helium' },
     });
     assert.equal(successRes.statusCode, 200);
     const successBody = JSON.parse(successRes.payload);
     assert.equal(successBody.ok, true);
-    assert.equal(successBody.model, 'models/gemini-4-hydrogen');
-    assert.deepEqual(testedWith, { provider: 'gemini', apiKey: 'valid-key', model: 'models/gemini-4-hydrogen' });
+    assert.equal(successBody.model, 'models/gemini-4-helium');
+    assert.deepEqual(testedWith, { provider: 'gemini', apiKey: 'valid-key', model: 'models/gemini-4-helium' });
 
     // Failed test
     shouldSucceed = false;
     const failRes = await app.inject({
       method: 'POST',
       url: '/api/v1/settings/test-gemini',
-      payload: { apiKey: 'bad-key', model: 'models/gemini-4-hydrogen' },
+      payload: { apiKey: 'bad-key', model: 'models/gemini-4-helium' },
     });
     assert.equal(failRes.statusCode, 400);
     const failBody = JSON.parse(failRes.payload);
@@ -148,8 +148,8 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
       method: 'PATCH',
       url: '/api/v1/settings',
       payload: {
-        geminiModel: 'models/gemini-4-hydrogen',
-        geminiFallbackModels: ['models/gemini-4-hydrogen'],
+        geminiModel: 'models/gemini-4-helium',
+        geminiFallbackModels: ['models/gemini-4-helium'],
       },
     });
     assert.equal(overlapRes.statusCode, 400);
@@ -161,7 +161,7 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
       method: 'PATCH',
       url: '/api/v1/settings',
       payload: {
-        geminiFallbackModels: ['models/gemini-4-hydrogen', 'models/gemini-4-hydrogen'],
+        geminiFallbackModels: ['models/gemini-4-helium', 'models/gemini-4-helium'],
       },
     });
     assert.equal(dupFallbackRes.statusCode, 400);
@@ -174,7 +174,7 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
     const store = new CatalogStore(db, { skipBackup: true });
     const app = await buildApp({ store, disableStatic: true });
 
-    for (const deprecatedOrUnsupported of ['models/gemini-3.8-flash', 'models/gemini-3.5-flash']) {
+    for (const deprecatedOrUnsupported of ['models/gemini-4-hydrogen', 'models/gemini-3.8-flash', 'models/gemini-3.5-flash']) {
       const invalidPrimary = await app.inject({
         method: 'PATCH',
         url: '/api/v1/settings',
@@ -217,7 +217,7 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
     assert.equal(invalidLegacyFallback.json().error, 'INVALID_SETTINGS');
   });
 
-  it('persists Gemini thinkingLevel for gemini-4-hydrogen and rejects unsupported values', async () => {
+  it('persists Gemini thinkingLevel for gemini-4-helium and rejects unsupported values', async () => {
     const db = new DatabaseSync(':memory:');
     const store = new CatalogStore(db, { skipBackup: true });
     const app = await buildApp({ store, disableStatic: true });
@@ -226,13 +226,13 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
       const validRes = await app.inject({
         method: 'PATCH',
         url: '/api/v1/settings',
-        payload: { geminiModel: 'models/gemini-4-hydrogen', geminiReasoningEffort: effort },
+        payload: { geminiModel: 'models/gemini-4-helium', geminiReasoningEffort: effort },
       });
       assert.equal(validRes.statusCode, 200);
       assert.equal(validRes.json().geminiReasoningEffort, effort);
     }
 
-    // Sending xhigh alone (with geminiModel omitted) is valid for gemini-4-hydrogen
+    // Sending xhigh alone (with geminiModel omitted) is valid for gemini-4-helium
     const standaloneXhigh = await app.inject({
       method: 'PATCH',
       url: '/api/v1/settings',
@@ -245,7 +245,7 @@ describe('Server Settings & Gemini AI Configuration (/api/v1/settings)', () => {
       const invalidEffort = await app.inject({
         method: 'PATCH',
         url: '/api/v1/settings',
-        payload: { geminiModel: 'models/gemini-4-hydrogen', geminiReasoningEffort: unsupportedEffort },
+        payload: { geminiModel: 'models/gemini-4-helium', geminiReasoningEffort: unsupportedEffort },
       });
       assert.equal(invalidEffort.statusCode, 400);
       assert.equal(invalidEffort.json().error, 'INVALID_SETTINGS');

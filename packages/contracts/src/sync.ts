@@ -453,9 +453,9 @@ export const updateSettingsInputSchema = z.object({
   data.deepseekReasoningEffort !== undefined, {
   message: 'At least one setting must be provided',
 }).refine(data => !data.geminiModel || !data.geminiModel.trim() || isSupportedGeminiModel(data.geminiModel), {
-  message: 'Unsupported Gemini model. Allowed model: models/gemini-4-hydrogen',
+  message: 'Unsupported Gemini model. Allowed model: models/gemini-4-helium',
 }).refine(data => !data.geminiFallbackModels || data.geminiFallbackModels.every(m => isSupportedGeminiModel(m)), {
-  message: 'Unsupported Gemini fallback model. Allowed model: models/gemini-4-hydrogen',
+  message: 'Unsupported Gemini fallback model. Allowed model: models/gemini-4-helium',
 }).refine(data => !data.openaiModel || !data.openaiModel.trim() || isSupportedOpenaiModel(data.openaiModel), {
   message: 'Unsupported OpenAI model. Allowed models: gpt-6-luna, gpt-6.1-terra',
 }).refine(data => !data.openaiChatgptModel || !data.openaiChatgptModel.trim() || isValidDynamicOpenaiModel(data.openaiChatgptModel), {

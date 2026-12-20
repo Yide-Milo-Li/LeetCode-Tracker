@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Switch Gemini from `models/gemini-4-hydrogen` to `models/gemini-4-helium`. Existing Hydrogen settings automatically use Helium.
+
 - Read long AI answers from the start: the chat follows a streaming answer until its question reaches the top, then holds, with a button back to the newest text.
 - Add chat commands behind `/` (next hint, worked example, complexity, recall quiz, practice review, similar problems, copy or clear the conversation) and follow-up buttons after an answer about a problem.
 - Edit the last typed question and ask it again, copy a question or a whole conversation as Markdown, and search a long chat History.

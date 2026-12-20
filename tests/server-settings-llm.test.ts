@@ -43,7 +43,7 @@ describe('Multi-Provider LLM Settings & Server Endpoints (/api/v1/settings)', ()
       url: '/api/v1/settings',
       payload: {
         geminiApiKey: 'AIzaSyGeminiKey',
-        geminiModel: 'models/gemini-4-hydrogen',
+        geminiModel: 'models/gemini-4-helium',
         geminiFallbackModels: [],
       },
     });
@@ -85,7 +85,7 @@ describe('Multi-Provider LLM Settings & Server Endpoints (/api/v1/settings)', ()
 
     // Gemini intact
     assert.equal(finalBody.geminiApiKey, 'AIzaSyGeminiKey');
-    assert.equal(finalBody.geminiModel, 'models/gemini-4-hydrogen');
+    assert.equal(finalBody.geminiModel, 'models/gemini-4-helium');
     assert.deepEqual(finalBody.geminiFallbackModels, []);
 
     // OpenAI intact
@@ -274,7 +274,7 @@ describe('Multi-Provider LLM Settings & Server Endpoints (/api/v1/settings)', ()
       method: 'PATCH',
       url: '/api/v1/settings',
       payload: {
-        geminiModel: 'models/gemini-4-hydrogen',
+        geminiModel: 'models/gemini-4-helium',
         geminiReasoningEffort: 'xhigh',
         openaiReasoningEffort: 'max',
         deepseekReasoningEffort: 'none',
@@ -691,7 +691,7 @@ describe('Native HTTP LLM Providers (OpenAI & DeepSeek)', () => {
     const geminiAssistant = new LLMAssistant({
       provider: 'gemini',
       apiKey: 'AIzaTest',
-      model: 'models/gemini-4-hydrogen',
+      model: 'models/gemini-4-helium',
       fallbackModels: [],
       reasoningEffort: 'xhigh',
       maxRetriesPerModel: 0,
@@ -705,12 +705,12 @@ describe('Native HTTP LLM Providers (OpenAI & DeepSeek)', () => {
     });
 
     const formatted = await geminiAssistant.formatProgressText('1. Two Sum | Accepted');
-    assert.equal(formatted.model, 'models/gemini-4-hydrogen');
+    assert.equal(formatted.model, 'models/gemini-4-helium');
 
     const defaultGeminiAssistant = new LLMAssistant({
       provider: 'gemini',
       apiKey: 'AIzaTest',
-      model: 'models/gemini-4-hydrogen',
+      model: 'models/gemini-4-helium',
       fallbackModels: [],
       maxRetriesPerModel: 0,
       initialBackoffMs: 0,
@@ -724,11 +724,11 @@ describe('Native HTTP LLM Providers (OpenAI & DeepSeek)', () => {
 
     await defaultGeminiAssistant.formatProgressText('1. Two Sum | Accepted');
     assert.deepEqual(geminiCalls, [
-      { model: 'models/gemini-4-hydrogen', thinkingLevel: 'XHIGH' },
-      { model: 'models/gemini-4-hydrogen', thinkingLevel: 'HIGH' },
+      { model: 'models/gemini-4-helium', thinkingLevel: 'XHIGH' },
+      { model: 'models/gemini-4-helium', thinkingLevel: 'HIGH' },
     ]);
 
-    const directGemini = new GeminiProvider({ apiKey: 'AIzaTest', defaultModel: 'models/gemini-4-hydrogen' });
+    const directGemini = new GeminiProvider({ apiKey: 'AIzaTest', defaultModel: 'models/gemini-4-helium' });
     assert.ok(directGemini);
   });
 });

@@ -61,13 +61,13 @@ it('offers only supported OpenAI, DeepSeek, and Gemini models even when legacy m
     updatedAt: 1,
     llmProvider: 'gemini',
     geminiModel: 'models/gemini-3.8-flash',
-    geminiFallbackModels: ['models/gemini-3.7-flash', 'models/gemini-4-hydrogen'],
+    geminiFallbackModels: ['models/gemini-3.7-flash', 'models/gemini-4-helium'],
   }));
   await act(async () => { render(<SettingsView lang="en" currentTheme="light" onLanguageChange={() => {}} onThemeChange={() => {}} section="ai" />); });
   fireEvent.click(screen.getByRole('button', { name: 'Advanced: model and endpoint' }));
   const geminiSelect = screen.getByLabelText('Preferred Model') as HTMLSelectElement;
-  assert.deepEqual([...geminiSelect.options].map(option => option.value), ['models/gemini-4-hydrogen']);
-  assert.equal(geminiSelect.value, 'models/gemini-4-hydrogen');
+  assert.deepEqual([...geminiSelect.options].map(option => option.value), ['models/gemini-4-helium']);
+  assert.equal(geminiSelect.value, 'models/gemini-4-helium');
   assert.equal(screen.queryByLabelText('Custom Model Identifier'), null);
   assert.equal(screen.queryByRole('group', { name: 'Candidate Fallback Models' }), null);
 });
@@ -762,7 +762,7 @@ it('formats raw text, reviews preview diff with conflict override, and commits i
 
   mock.method(api, 'getProgressImportStatus', async () => ({
     configured: true,
-    model: 'models/gemini-4-hydrogen',
+    model: 'models/gemini-4-helium',
   }));
 
   mock.method(api, 'getProgressSnapshots', async () => ({
@@ -783,7 +783,7 @@ it('formats raw text, reviews preview diff with conflict override, and commits i
       },
     ],
     unparsedSnippets: [],
-    model: 'models/gemini-4-hydrogen',
+    model: 'models/gemini-4-helium',
   }));
 
   const mockPreview = mock.method(api, 'previewProgressImport', async () => ({
@@ -907,7 +907,7 @@ it('configures Gemini API key with default dots masking, eye icon toggle, and mo
     timezone: 'UTC',
     geminiApiKey: 'AIzaSyExistingKey123',
     geminiModel: 'models/gemini-3.8-flash',
-    geminiFallbackModels: ['models/gemini-4-hydrogen'],
+    geminiFallbackModels: ['models/gemini-4-helium'],
     updatedAt: 1,
   }));
 
@@ -921,7 +921,7 @@ it('configures Gemini API key with default dots masking, eye icon toggle, and mo
     updatedAt: 2,
   }));
 
-  mock.method(api, 'testGeminiConnection', async () => ({ ok: true, model: 'models/gemini-4-hydrogen' }));
+  mock.method(api, 'testGeminiConnection', async () => ({ ok: true, model: 'models/gemini-4-helium' }));
 
   await act(async () => {
     render(<SettingsView lang="en" currentTheme="light" onLanguageChange={() => {}} onThemeChange={() => {}} section="ai" />);
@@ -962,11 +962,11 @@ it('configures Gemini API key with default dots masking, eye icon toggle, and mo
   fireEvent.click(advanced);
   assert.equal(advanced.getAttribute('aria-expanded'), 'true');
 
-  // 5. Test Preferred Model dropdown and Hydrogen reasoning effort options
+  // 5. Test Preferred Model dropdown and Helium reasoning effort options
   const modelSelect = screen.getByLabelText('Preferred Model') as HTMLSelectElement;
   assert.ok(modelSelect);
-  assert.deepEqual([...modelSelect.options].map(o => o.value), ['models/gemini-4-hydrogen']);
-  assert.equal(modelSelect.value, 'models/gemini-4-hydrogen');
+  assert.deepEqual([...modelSelect.options].map(o => o.value), ['models/gemini-4-helium']);
+  assert.equal(modelSelect.value, 'models/gemini-4-helium');
   const effortSelect = screen.getByLabelText('Reasoning Effort') as HTMLSelectElement;
   assert.deepEqual([...effortSelect.options].map(o => o.value), ['low', 'medium', 'high', 'xhigh']);
   assert.equal(effortSelect.value, 'high');
@@ -988,7 +988,7 @@ it('configures Gemini API key with default dots masking, eye icon toggle, and mo
   assert.equal(updateCalls.mock.callCount(), 1);
   const sentPayload = updateCalls.mock.calls[0].arguments[0];
   assert.equal(sentPayload.geminiApiKey, 'AIzaSyPastedKey456');
-  assert.equal(sentPayload.geminiModel, 'models/gemini-4-hydrogen');
+  assert.equal(sentPayload.geminiModel, 'models/gemini-4-helium');
   assert.equal(sentPayload.geminiReasoningEffort, 'xhigh');
   assert.deepEqual(sentPayload.geminiFallbackModels, []);
   assert.ok(screen.getByText('AI settings saved'));
@@ -998,7 +998,7 @@ it('configures Gemini API key with default dots masking, eye icon toggle, and mo
   await act(async () => {
     fireEvent.click(testBtn);
   });
-  assert.ok(screen.getByText('Connection successful (models/gemini-4-hydrogen)'));
+  assert.ok(screen.getByText('Connection successful (models/gemini-4-helium)'));
 });
 
 it('renders vendor-specific reasoning effort choices for OpenAI and DeepSeek', async () => {

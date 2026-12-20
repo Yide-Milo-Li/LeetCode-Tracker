@@ -101,7 +101,7 @@ export function createSettingsOperations(context: ApplicationContext) {
         if (!normalizedModel) {
           return fail(400, {
             error: 'INVALID_SETTINGS',
-            message: 'Unsupported Gemini model. Allowed model: models/gemini-4-hydrogen',
+            message: 'Unsupported Gemini model. Allowed model: models/gemini-4-helium',
           });
         }
         effectiveModel = normalizedModel;
@@ -174,7 +174,7 @@ export function createSettingsOperations(context: ApplicationContext) {
       if (!normalizedModel) {
         return fail(400, {
           error: 'INVALID_SETTINGS',
-          message: 'Unsupported Gemini model. Allowed model: models/gemini-4-hydrogen',
+          message: 'Unsupported Gemini model. Allowed model: models/gemini-4-helium',
         });
       }
       model = normalizedModel;

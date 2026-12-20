@@ -370,7 +370,7 @@ test('Gemini streaming maps roles, skips empty chunks and requires a finish reas
     streamFn: async params => { seen.push(params); return (async function* () { yield* chunks; })(); },
   });
   const run = (target: GeminiProvider) => collect(onDelta => target.streamChat({
-    model: 'models/gemini-4-hydrogen', systemInstruction: 'Be brief.', messages: [{ role: 'user', content: 'Hints only.' }, ...turns],
+    model: 'models/gemini-4-helium', systemInstruction: 'Be brief.', messages: [{ role: 'user', content: 'Hints only.' }, ...turns],
     abortSignal: new AbortController().signal, reasoningEffort: 'low', onDelta,
   }));
 
@@ -462,7 +462,7 @@ test('chat routes concurrent selections independently of the unconfigured settin
       assert.equal(assistant.getStatus().provider, 'gemini');
       for (const [selection, expected] of [
         [{ ...deepseek, reasoningEffort: 'medium' }, 400], [{ ...openai, model: 'unknown' }, 400],
-        [{ provider: 'gemini', model: 'models/gemini-4-hydrogen', reasoningEffort: 'high' }, 503],
+        [{ provider: 'gemini', model: 'models/gemini-4-helium', reasoningEffort: 'high' }, 503],
       ] as const) assert.equal((await post(app, { selection, messages: turns })).statusCode, expected);
       assert.equal((await post(app, { selection: openai, provider: 'deepseek', messages: turns })).statusCode, 400);
       assert.equal(requests.length, 2);
@@ -1300,7 +1300,7 @@ test('Gemini declares tools, returns function calls and replays their parts with
     },
   });
   const run = (steps?: ChatToolStep[]) => collect(onDelta => provider.streamChat({
-    model: 'models/gemini-4-hydrogen', systemInstruction: 's', messages: turns, tools: [lookup], steps, abortSignal: new AbortController().signal, onDelta,
+    model: 'models/gemini-4-helium', systemInstruction: 's', messages: turns, tools: [lookup], steps, abortSignal: new AbortController().signal, onDelta,
   }));
 
   const first = await run();
