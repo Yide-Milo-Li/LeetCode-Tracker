@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.7.0]
+
+- Answer simple tracker queries locally and send less context for hints.
+
 - Switch Gemini from `models/gemini-4-hydrogen` to `models/gemini-4-helium`. Existing Hydrogen settings automatically use Helium.
 
 - Read long AI answers from the start: the chat follows a streaming answer until its question reaches the top, then holds, with a button back to the newest text.

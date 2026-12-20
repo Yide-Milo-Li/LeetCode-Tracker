@@ -1,5 +1,9 @@
 # Implementation status
 
+## Release 1.7.0
+
+[Release notes](releases/1.7.0.md) · [Tagged CI and packaging checks](https://github.com/Yide-Milo-Li/LeetCode-Tracker/actions/workflows/ci.yml). Packaging checks do not verify live Gemini access or an in-place upgrade on a physical device.
+
 ## Release 1.6.0
 
 Version 1.6.0 adds the AI chat with read tools and confirmable changes, the embedded leetcode.com practice view with its chat and note panel, and Sign in with ChatGPT for OpenAI. AI chat conversations move from browser storage into a device-local `chat_threads` table, outside migration files, device sync and the sync content hash. Chat changes gain a per-answer lookup budget, confirmation for section replacement, all-or-nothing undo of practice records and restart-safe undo details. The embedded practice view supports leetcode.com only, closes finished sign-in popups and gives every opened view its own webview label. [Release notes](releases/1.6.0.md)
