@@ -24,7 +24,7 @@ import { ApiError } from '../platform/index.ts';
 import { localizeApiError } from '../error-i18n.ts';
 import { useWorkspace } from '../workspace.tsx';
 import { useAsyncResource } from '../hooks/useAsyncResource.ts';
-import { applyDraft, describeChange, draftOf, isDecided, type AttemptDraft, type ChangeDraft, type ChatChange } from '../chat/chat-changes.ts';
+import { applyDraft, canReconcilePractice, describeChange, draftOf, isDecided, type AttemptDraft, type ChangeDraft, type ChatChange } from '../chat/chat-changes.ts';
 import type { ChatAction, ChatAsk, ChatProblemRef } from '../chat/chat-context.ts';
 import { commandQuery, matchCommands, type ChatCommand } from '../chat/chat-commands.ts';
 import {
@@ -110,6 +110,9 @@ function lastUsed(usedAt: number, lang: Language, now = Date.now()): string {
 /** Why a confirmation, or the undo of an applied change, was refused, in terms of what to do next. */
 function changeError(error: { code: string; message: string }, lang: Language, undoing: boolean): string {
   const zh = lang === 'zh';
+  if (error.code === 'CHAT_HISTORY_SAVE_FAILED') {
+    return zh ? '无法保存本次确认。请在对话历史可用后重试。' : 'Could not save the confirmation. Try again when conversation history is available.';
+  }
   if (error.code === 'NOTE_CHANGED') {
     return zh ? '笔记在 AI 读取之后有了改动。请让它重新准备这次修改。' : 'The note changed after the AI read it. Ask it to prepare the change again.';
   }
@@ -198,20 +201,33 @@ function ChangeCard({ change, lang, onConfirm, onDismiss, onUndo }: {
           )}
         </>
       )}
-      {change.error && (change.state === 'failed' || change.state === 'applied') && (
+      {change.error && !change.undoOutcomeUnknown && (change.state === 'failed' || change.state === 'applied') && (
         <p className="chat-change-error" role="alert">{changeError(change.error, lang, change.state === 'applied')}</p>
       )}
-      {decided ? (
+      {change.state === 'unconfirmed' ? (
+        <div className="chat-change-actions">
+          <p role="status">{canReconcilePractice(change)
+            ? (zh ? '未收到保存回执。可使用原操作编号重试这次记录。' : 'No save receipt arrived. Retry this record with its original operation ID.')
+            : (zh ? '未收到保存回执。请在对应页面核对这项改动。' : 'No save receipt arrived. Check this change in the tracker.')}</p>
+          {canReconcilePractice(change) && <button type="button" className="btn btn-primary btn-sm" onClick={() => onConfirm()}>
+            {zh ? '重试原记录' : 'Retry original record'}
+          </button>}
+        </div>
+      ) : decided ? (
         <div className="chat-change-status">
           <p role="status">
-            {change.state === 'applied' && <Check size={14} aria-hidden="true" />}
-            {change.state === 'applied' ? view.done
+            {change.state === 'applied' && !change.undoOutcomeUnknown && <Check size={14} aria-hidden="true" />}
+            {change.state === 'applied' ? (change.undoOutcomeUnknown
+              ? (zh ? '未收到撤销回执。请在对应页面核对当前数据。' : 'No undo receipt arrived. Check the current data in the tracker.')
+              : view.done)
               : change.state === 'undoing' ? (zh ? '正在撤销…' : 'Undoing…')
               : change.state === 'undone' ? (zh ? '已撤销，数据恢复到了改动之前' : 'Undone. The data is as it was before.')
               : (zh ? '已取消，没有改动' : 'Dismissed, nothing changed')}
           </p>
           {change.state === 'applied' && change.undo && (
-            <button type="button" className="text-link" onClick={onUndo}>{zh ? '撤销' : 'Undo'}</button>
+            <button type="button" className="text-link" onClick={onUndo}>
+              {change.undoOutcomeUnknown ? (zh ? '重试原撤销操作' : 'Retry original undo') : (zh ? '撤销' : 'Undo')}
+            </button>
           )}
         </div>
       ) : editing ? (
@@ -457,8 +473,6 @@ export function ChatPanel({
   const status = connection === 'failed' ? null : connection;
   /** Bumped to read the provider again; see the status effect below. */
   const [statusCheck, setStatusCheck] = useState(0);
-  // Held by the controller, so text typed here survives closing the panel or switching conversations.
-  const { draft, setDraft } = chat;
   const panel = useRef<HTMLElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const focusAfterSelection = useRef(false);
@@ -481,8 +495,9 @@ export function ChatPanel({
   const scripted = useRef<number | null>(null);
   /** The newest text is in view; otherwise a button offers the way back to it. */
   const [atLatest, setAtLatest] = useState(true);
-  /** The question being edited, with the draft it replaced in the field. */
-  const [editing, setEditing] = useState<{ id: string; draft: string } | null>(null);
+  /** The edit belongs to this panel. Closing it leaves the controller's per-thread draft intact. */
+  const [editing, setEditing] = useState<{ id: string; key: string; text: string } | null>(null);
+  const waitingQuestion = useRef<{ key: string; text: string } | null>(null);
   /**
    * The command list. `forced` is the button opening it over any draft; `dismissed` is the draft
    * it was closed on with Esc, so it stays closed until the text changes.
@@ -509,7 +524,16 @@ export function ChatPanel({
   }, []);
   const refused = chat.entries.at(-1)?.error?.code === 'CHAT_PROVIDER_CHANGED' ? chat.entries.at(-1)!.id : null;
   useEffect(() => { if (refused) setStatusCheck(count => count + 1); }, [refused]);
-  const { ready, provider, selection, unavailableModel } = conversationRecipient(status, chat.selectionOf(chat.current.key));
+  const { ready: providerReady, provider, selection, unavailableModel } = conversationRecipient(status, chat.selectionOf(chat.current.key));
+  const ready = providerReady && chat.historyStatus === 'ready';
+  const canSubmit = providerReady && chat.historyStatus !== 'failed';
+  const editable = ready && !chat.busy ? editableQuestion(chat.entries) : null;
+  const editingId = editing && editing.key === chat.current.key && editable?.id === editing.id ? editing.id : null;
+  const draft = editingId ? editing!.text : chat.draft;
+  const setDraft = (text: string) => {
+    if (editingId) setEditing({ ...editing!, text });
+    else chat.setDraft(text);
+  };
   useLayoutEffect(() => {
     if (!focusAfterSelection.current) return;
     focusAfterSelection.current = false;
@@ -566,14 +590,11 @@ export function ChatPanel({
     field.style.height = `${Math.min(field.scrollHeight, 148)}px`;
   }, [draft]);
 
-  const editable = ready && !chat.busy ? editableQuestion(chat.entries) : null;
   // The edit ends when its question is no longer the one that can be replaced: another
   // conversation is shown, the conversation was cleared, or an answer started some other way.
-  const editingId = editing && editable?.id === editing.id ? editing.id : null;
   useEffect(() => { if (editing && !editingId) setEditing(null); }, [editing, editingId]);
   const startEditing = (entry: ChatEntry) => {
-    setEditing({ id: entry.id, draft: editingId ? editing!.draft : draft });
-    setDraft(entry.content);
+    setEditing({ id: entry.id, key: chat.current.key, text: entry.content });
     input.current?.focus();
     // The question being replaced stays in sight while its text is edited below.
     follow.current = 'free';
@@ -581,18 +602,19 @@ export function ChatPanel({
   };
   const cancelEditing = () => {
     if (!editing) return;
-    setDraft(editing.draft);
     setEditing(null);
     input.current?.focus();
   };
 
   const ask = (text: string) => {
-    if (!ready || chat.busy || !text.trim()) return;
+    if (!canSubmit || chat.busy || !text.trim()) return;
+    if (chat.historyStatus === 'loading') {
+      waitingQuestion.current = { key: chat.current.key, text };
+      return;
+    }
     follow.current = 'question';
     if (editingId) {
       chat.edit(text, { provider, selection });
-      // What was in the field before the edit comes back.
-      setDraft(editing!.draft);
       setEditing(null);
     } else {
       chat.send(text, { provider, selection });
@@ -601,6 +623,18 @@ export function ChatPanel({
     // A suggestion button disappears once the conversation starts; keep the keyboard in the field.
     input.current?.focus();
   };
+  // Honor a send pressed during a successful initial read. A failed read, another draft,
+  // closing the panel or changing conversations cancels it before a later retry.
+  useEffect(() => {
+    const waiting = waitingQuestion.current;
+    if (!waiting) return;
+    if (waiting.key !== chat.current.key || waiting.text !== chat.draft || chat.historyStatus === 'failed') {
+      waitingQuestion.current = null;
+    } else if (chat.historyStatus === 'ready') {
+      waitingQuestion.current = null;
+      if (ready) ask(waiting.text);
+    }
+  }, [chat.current.key, chat.draft, chat.historyStatus, ready]);
   /**
    * Send a preset about a problem, by default this conversation's; hints climb one rung per
    * request. A preset about another problem goes to that problem's conversation.
@@ -609,7 +643,7 @@ export function ChatPanel({
     if (!about) return;
     const thread = problemThread(about);
     const recipient = conversationRecipient(status, chat.selectionOf(thread.key));
-    if (!recipient.ready) return;
+    if (!recipient.ready || chat.historyStatus !== 'ready') return;
     const shown = thread.key === chat.current.key;
     if (shown && chat.busy) return;
     const target = shown && chat.current.problem ? chat.current.problem : about;
@@ -630,11 +664,11 @@ export function ChatPanel({
     input.current?.focus();
   };
   useEffect(() => {
-    if (!pending || !status) return;
+    if (!pending || !status || chat.historyStatus === 'loading') return;
     onPendingHandled();
     // The problem it was asked about, even if another one's conversation is shown by now.
     runAction(pending.action, pending.problem);
-  }, [pending, status]);
+  }, [pending, status, chat.historyStatus]);
 
   const providerName = provider ? providerNames[provider] : '';
   const nextHint = problem ? hintLabel(nextHintLevel(chat.entries, problem.frontendId), lang) : null;
@@ -891,7 +925,7 @@ export function ChatPanel({
           </Feedback>
         ) : connection === null ? (
           <p className="chat-thinking" role="status">{zh ? '正在检查 AI 连接…' : 'Checking the AI connection…'}</p>
-        ) : !ready && (
+        ) : !providerReady && (
           <div className="chat-empty">
             <p>{unavailableModel
               ? (zh ? '当前连接已不支持此模型。请在输入框下方选择其他模型。' : 'This connection no longer supports the selected model. Choose another below the input.')
@@ -901,6 +935,17 @@ export function ChatPanel({
             <button type="button" className="btn btn-secondary" onClick={onOpenAiSettings}>{zh ? '打开 AI 设置' : 'Open AI settings'}</button>
           </div>
         )}
+        {chat.historySaveFailed && (
+          <Feedback retry={{ label: zh ? '重试保存对话' : 'Retry saving history', run: chat.retrySavingHistory }}>
+            {zh ? '部分对话改动尚未保存。请在关闭应用前重试。' : 'Some conversation changes could not be saved. Retry before closing the app.'}
+          </Feedback>
+        )}
+        {chat.historyStatus === 'failed' && (
+          <Feedback retry={{ label: zh ? '重新读取对话' : 'Retry loading history', run: chat.retryHistory }}>
+            {zh ? '无法读取已保存的对话。请重新读取后再发送。' : 'Could not read your saved conversations. Reload history before sending.'}
+          </Feedback>
+        )}
+        {chat.historyStatus === 'loading' && providerReady && <p role="status">{zh ? '正在读取对话…' : 'Loading conversations…'}</p>}
         {ready && empty && (
           <div className="chat-empty">
             <div className="chat-empty-intro">
@@ -1031,7 +1076,7 @@ export function ChatPanel({
             rows={1}
             value={draft}
             maxLength={CHAT_MAX_MESSAGE_CHARS}
-            disabled={!ready}
+            disabled={!providerReady}
             aria-label={zh ? '向 AI 提问' : 'Ask AI a question'}
             placeholder={zh ? '输入问题，Enter 发送' : 'Ask a question, Enter to send'}
             aria-autocomplete="list"
@@ -1080,7 +1125,7 @@ export function ChatPanel({
               // In an empty field, Up brings the last question back for editing.
               if (event.key === 'ArrowUp' && !draft && !event.nativeEvent.isComposing) {
                 const last = chat.entries.findLast(entry => entry.role === 'user');
-                if (last) {
+                if (last && canRetryChatAnswer(chat.entries.at(-1))) {
                   event.preventDefault();
                   setDraft(last.content);
                 }
@@ -1090,7 +1135,7 @@ export function ChatPanel({
           {chat.busy
             ? <button type="button" className="chat-send" aria-label={zh ? '停止回答' : 'Stop answering'} onClick={chat.stop}><Square size={14} aria-hidden="true" /></button>
             // The field keeps focus on a press, so a command being typed is still listed when the click lands.
-            : <button type="submit" className="chat-send" aria-label={zh ? '发送' : 'Send'} disabled={!ready || !draft.trim()}
+            : <button type="submit" className="chat-send" aria-label={zh ? '发送' : 'Send'} disabled={!canSubmit || !draft.trim()}
               onMouseDown={event => event.preventDefault()}><ArrowUp size={16} aria-hidden="true" /></button>}
         </div>
         <div className="chat-composer-controls">
@@ -1102,7 +1147,7 @@ export function ChatPanel({
               {draft.length.toLocaleString(zh ? 'zh-CN' : 'en-US')} / {CHAT_MAX_MESSAGE_CHARS.toLocaleString(zh ? 'zh-CN' : 'en-US')}
             </span>
           )}
-          {provider && status && <ChatModelPicker key={chat.current.key} lang={lang} popover={modelPicker} busy={chat.busy}
+          {provider && status && chat.historyStatus === 'ready' && <ChatModelPicker key={chat.current.key} lang={lang} popover={modelPicker} busy={chat.busy}
             providers={status.providers ?? []} active={selection ?? { provider, model: status.model, reasoningEffort: getDefaultReasoningEffort(provider, status.model) }}
             hasHistory={!empty} hasProblem={Boolean(problem)} onSettings={onOpenAiSettings}
             onApply={next => {

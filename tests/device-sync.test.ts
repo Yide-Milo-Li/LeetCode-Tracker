@@ -258,6 +258,68 @@ test('desktop MCP writes report known remote changes and remain publishable loca
   }
 });
 
+test('a strategy-only profile can archive and recover its weekdays on first receive', async () => {
+  const shared = mkdtempSync(join(tmpdir(), 'schedule-first-receive-'));
+  const source = await profile('catalog'), target = await profile('schedule');
+  const sender = await device(source), receiver = await device(target);
+  try {
+    for (const client of [sender, receiver]) await client.call('PUT', '/api/v1/sync/config', { transport: 'folder', folderPath: shared });
+    await source.store.importJsonl(JSON.stringify({ id: '3', title: 'Fixture problem', difficulty: 'Easy' }));
+    const saved = await target.store.planning.saveStrategy({ name: 'Weekday practice', weekdays: [2, 5], rules: {
+      dailyCount: 1, difficulty: { Easy: 100, Medium: 0, Hard: 0 }, tags: [], premium: false, reviewEnabled: false, reviewPercent: null, preference: '',
+    } });
+    const published = await sender.call('POST', '/api/v1/sync/publish', {});
+    const preview = (snapshotId: string) => receiver.call('POST', '/api/v1/sync/receive/preview', { snapshotId });
+    const receive = (previewId: string, localChanges?: 'fork') => receiver.call('POST', '/api/v1/sync/receive', { previewId, localChanges });
+    const incoming = await preview(published.body.snapshot.snapshotId);
+    assert.equal(incoming.body.localDirty, true);
+    assert.equal((await receive(incoming.body.previewId)).body.error, 'SYNC_LOCAL_CHANGES');
+    assert.deepEqual(target.store.planning.strategy(saved.id)?.weekdays, [2, 5]);
+    const accepted = await receive(incoming.body.previewId, 'fork');
+    assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+    assert.ok(accepted.body.forkSnapshotId);
+    const archived = await preview(accepted.body.forkSnapshotId);
+    assert.equal(archived.body.localDirty, false);
+    assert.equal((await receive(archived.body.previewId)).status, 200);
+    assert.deepEqual(target.store.planning.strategy(saved.id)?.weekdays, [2, 5]);
+  } finally {
+    await sender.app.close(); await receiver.app.close(); source.close(); target.close();
+    rmSync(shared, { recursive: true, force: true });
+  }
+});
+
+test('first receive protects portable settings saved before adding any problems', async t => {
+  const source = await profile('preferences-source'), target = await profile('preferences-target');
+  const shared = mkdtempSync(join(tmpdir(), 'sync-portable-preferences-'));
+  const sender = await device(source), receiver = await device(target);
+  t.after(async () => {
+    await sender.app.close(); await receiver.app.close();
+    source.close(); target.close(); rmSync(shared, { recursive: true, force: true });
+  });
+  for (const client of [sender, receiver]) {
+    await client.call('PUT', '/api/v1/sync/config', { transport: 'folder', folderPath: shared });
+  }
+  await source.store.importJsonl(JSON.stringify({ id: '1', title: 'Fixture', difficulty: 'Easy' }));
+  const published = await sender.call('POST', '/api/v1/sync/publish', {});
+  const preview = (snapshotId: string) => receiver.call('POST', '/api/v1/sync/receive/preview', { snapshotId });
+  const receive = (previewId: string, localChanges?: 'fork') => receiver.call('POST', '/api/v1/sync/receive', { previewId, localChanges });
+  // Device-local settings and the initial language/theme are present even on a new device.
+  await target.store.updateSettings({ openaiApiKey: 'synthetic-api-key' });
+  const fresh = await preview(published.body.snapshot.snapshotId);
+  assert.equal(fresh.body.localDirty, false);
+  await target.store.updateSettings({ timezone: 'Asia/Tokyo', theme: 'dark' });
+  const changed = await preview(published.body.snapshot.snapshotId);
+  assert.equal(changed.body.localDirty, true);
+  assert.equal((await receive(changed.body.previewId)).body.error, 'SYNC_LOCAL_CHANGES');
+  assert.equal(target.store.getSettings().timezone, 'Asia/Tokyo');
+  const accepted = await receive(changed.body.previewId, 'fork');
+  assert.equal(accepted.status, 200);
+  const archived = await preview(accepted.body.forkSnapshotId);
+  assert.equal((await receive(archived.body.previewId)).status, 200);
+  assert.equal(target.store.getSettings().timezone, 'Asia/Tokyo');
+  assert.equal(target.store.getSettings().theme, 'dark');
+});
+
 test('forks are never resolved silently and resolution converges the devices', async () => {
   const shared = mkdtempSync(join(tmpdir(), 'fork drive '));
   const a = await profile('fork-a'), b = await profile('fork-b');

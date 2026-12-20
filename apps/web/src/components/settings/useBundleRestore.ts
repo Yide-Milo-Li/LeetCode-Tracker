@@ -4,7 +4,7 @@
  * Owned by `SettingsView` (not the Data tab) so a selected bundle awaiting confirmation and the
  * last restore message survive switching between Settings tabs.
  */
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { snapshotBundleSchema, type SnapshotBundle } from '../../../../../packages/contracts/src/notes.ts';
 import { MAX_BUNDLE_BYTES } from '../../../../../packages/contracts/src/migration.ts';
 import { api } from '../../api.ts';
@@ -27,48 +27,58 @@ export function useBundleRestore(lang: Language) {
   const [importingBundle, setImportingBundle] = useState(false);
   const [bundleSuccess, setBundleSuccess] = useState('');
   const [bundleError, setBundleError] = useState('');
-  const [pendingBundle, setPendingBundle] = useState<SnapshotBundle | null>(null);
+  const [pending, setPending] = useState<{ fileName: string; bundle: SnapshotBundle } | null>(null);
   const bundleFileInputRef = useRef<HTMLInputElement | null>(null);
+  const selection = useRef(0);
+  const restoring = useRef(false);
+  useEffect(() => () => { selection.current++; }, []);
+
+  const cancelSelection = useCallback(() => {
+    selection.current++;
+    setPending(null);
+    setBundleError('');
+    setBundleSuccess('');
+  }, []);
 
   /** Read selected JSON snapshot bundle file. */
   function handleSelectBundleFile(e: React.ChangeEvent<HTMLInputElement>) {
+    if (restoring.current) return;
+    cancelSelection();
+    const version = selection.current;
     const file = e.target.files?.[0];
     if (!file) return;
-    setBundleError('');
-    setBundleSuccess('');
-
-    setPendingBundle(null);
+    e.target.value = '';
     if (file.size > MAX_BUNDLE_BYTES) {
       setBundleError(zh ? '迁移文件不能超过 64 MiB。' : 'Migration files must not exceed 64 MiB.');
-      e.target.value = '';
       return;
     }
     const reader = new FileReader();
     reader.onload = () => {
+      if (version !== selection.current) return;
       try {
         const text = String(reader.result);
         const parsed = snapshotBundleSchema.parse(JSON.parse(text));
-        setPendingBundle(parsed);
+        setPending({ fileName: file.name, bundle: parsed });
       } catch {
         setBundleError(zh ? '无效或不支持的迁移文件。' : 'Invalid or unsupported migration file.');
       }
     };
     reader.onerror = () => {
-      setBundleError(zh ? '读取文件失败。' : 'Failed to read file.');
+      if (version === selection.current) setBundleError(zh ? '读取文件失败。' : 'Failed to read file.');
     };
     reader.readAsText(file);
-    e.target.value = '';
   }
 
   /** Execute atomic snapshot bundle restoration with automatic safety backup. */
   async function handleConfirmRestore() {
-    if (!pendingBundle) return;
+    if (!pending || restoring.current) return;
+    restoring.current = true;
     setImportingBundle(true);
     setBundleError('');
     setBundleSuccess('');
 
     try {
-      const res = await api.importBundle(pendingBundle);
+      const res = await api.importBundle(pending.bundle);
       if (res.ok) {
         setBundleSuccess(
           zh
@@ -85,8 +95,9 @@ export function useBundleRestore(lang: Language) {
     } catch (err) {
       setBundleError(localizeApiError(err, lang, zh ? '还原失败。' : 'Restore failed.'));
     } finally {
+      restoring.current = false;
       setImportingBundle(false);
-      setPendingBundle(null);
+      setPending(null);
     }
   }
 
@@ -94,8 +105,8 @@ export function useBundleRestore(lang: Language) {
     importingBundle,
     bundleSuccess,
     bundleError,
-    pendingBundle,
-    setPendingBundle,
+    pending,
+    cancelSelection,
     bundleFileInputRef,
     handleSelectBundleFile,
     handleConfirmRestore,

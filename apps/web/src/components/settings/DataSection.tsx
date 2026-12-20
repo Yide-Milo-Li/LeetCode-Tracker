@@ -1,5 +1,6 @@
 /** "Data" Settings tab: cross-device migration bundle export/restore and note-app exports. */
 import { Download, Upload, Archive, AlertTriangle } from 'lucide-react';
+import { useEffect } from 'react';
 import { api } from '../../api.ts';
 import { translations, type Language } from '../../i18n.ts';
 import { ExportLink } from '../ExportLink.tsx';
@@ -20,12 +21,18 @@ export function DataSection({ lang, bundle }: DataSectionProps) {
     importingBundle,
     bundleSuccess,
     bundleError,
-    pendingBundle,
-    setPendingBundle,
+    pending,
+    cancelSelection,
     bundleFileInputRef,
     handleSelectBundleFile,
     handleConfirmRestore,
   } = bundle;
+  const pendingBundle = pending?.bundle;
+  useEffect(() => {
+    const input = bundleFileInputRef.current;
+    input?.addEventListener('cancel', cancelSelection);
+    return () => input?.removeEventListener('cancel', cancelSelection);
+  }, [bundleFileInputRef, cancelSelection]);
 
   return (
     <div role="tabpanel" id="settings-panel-data" aria-labelledby="settings-tab-data" className="settings-panel">
@@ -71,7 +78,10 @@ export function DataSection({ lang, bundle }: DataSectionProps) {
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={() => bundleFileInputRef.current?.click()}
+              onClick={() => {
+                cancelSelection();
+                bundleFileInputRef.current?.click();
+              }}
               disabled={importingBundle}
             >
               <Upload size={16} />
@@ -82,6 +92,7 @@ export function DataSection({ lang, bundle }: DataSectionProps) {
               type="file"
               accept=".json,application/json"
               hidden
+              disabled={importingBundle}
               onChange={handleSelectBundleFile}
             />
           </div>
@@ -92,6 +103,7 @@ export function DataSection({ lang, bundle }: DataSectionProps) {
                 <AlertTriangle size={16} aria-hidden="true" />
                 <span>{zh ? '确认替换当前设备的数据？' : 'Replace This Device’s Data?'}</span>
               </div>
+              <p>{zh ? '所选文件' : 'Selected file'} · <strong>{pending.fileName}</strong></p>
               <p>
                 {pendingBundle.version !== 1
                   ? `${zh ? '完整迁移' : 'Complete migration'} · v${pendingBundle.appVersion} · ${pendingBundle.tables.problems.length} ${zh ? '题目' : 'problems'} · ${pendingBundle.tables.practice_records.length} ${zh ? '练习记录' : 'practice records'} · ${pendingBundle.tables.progress_snapshots.length} ${zh ? '进度记录' : 'progress snapshots'} · ${pendingBundle.tables.problem_notes.length} ${zh ? '笔记' : 'notes'}`
@@ -114,7 +126,7 @@ export function DataSection({ lang, bundle }: DataSectionProps) {
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
-                  onClick={() => setPendingBundle(null)}
+                  onClick={cancelSelection}
                   disabled={importingBundle}
                 >
                   {zh ? '取消' : 'Cancel'}
